@@ -1,0 +1,399 @@
+package com.lftuner.app
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.content.pm.PackageManager
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.slider.Slider
+import java.util.Locale
+import kotlin.math.roundToInt
+
+class MainActivity : AppCompatActivity(), BleManager.Listener {
+
+    private data class ParamDef(
+        val key: String,
+        val label: String,
+        val min: Float = 0f,
+        val max: Float = 100f,
+        val step: Float = 1f,
+        val defaultVal: Float = 0f,
+        val options: List<String>? = null
+    )
+
+    private val sections: List<Pair<String, List<ParamDef>>> = listOf(
+        "PID" to listOf(
+            ParamDef("kp", "Kp (proporsional)", 0f, 60f, 0.5f, 12f),
+            ParamDef("ki", "Ki (integral)", 0f, 1f, 0.01f, 0f),
+            ParamDef("kd", "Kd (turunan)", 0f, 200f, 1f, 40f)
+        ),
+        "Gerak" to listOf(
+            ParamDef("base", "Kecepatan dasar %", 15f, 100f, 1f, 45f),
+            ParamDef("max", "Kecepatan maksimum %", 15f, 100f, 1f, 80f),
+            ParamDef("slow", "Pelambatan di tikungan", 0f, 1f, 0.05f, 0.4f),
+            ParamDef("minpwm", "PWM minimum motor %", 0f, 70f, 1f, 35f),
+            ParamDef("trim", "Trim motor (+ kiri lebih cepat)", -20f, 20f, 1f, 0f)
+        ),
+        "Sensor" to listOf(
+            ParamDef("thr", "Ambang garis (0-255)", 30f, 230f, 1f, 128f),
+            ParamDef("inv", "Polaritas", defaultVal = 0f, options = listOf("Garis = nilai tinggi", "Dibalik")),
+            ParamDef("flip", "Urutan sensor", defaultVal = 0f, options = listOf("A0 di kiri", "A0 di kanan"))
+        ),
+        "Misi" to listOf(
+            ParamDef("mode", "Mode", defaultVal = 1f, options = listOf("Ikuti garis saja", "Misi lengkap")),
+            ParamDef("dir", "Arah belok di T", defaultVal = 1f, options = listOf("Kiri", "Kanan")),
+            ParamDef("cross", "Jumlah garis silang", 0f, 6f, 1f, 3f),
+            ParamDef("turn", "Kecepatan belok %", 15f, 100f, 1f, 50f),
+            ParamDef("adv", "Maju sebelum belok (ms)", 0f, 600f, 10f, 150f),
+            ParamDef("blank", "Jeda deteksi (ms)", 50f, 1000f, 10f, 300f)
+        )
+    )
+
+    private val stateNames = arrayOf("IDLE", "SIAP", "IKUTI GARIS", "SIMPANG", "BELOK", "SELESAI", "KALIBRASI")
+
+    private lateinit var ble: BleManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val debounceMap = HashMap<String, Runnable>()
+
+    private lateinit var viewStatusDot: View
+    private lateinit var tvConnStatus: TextView
+    private lateinit var btnConnect: MaterialButton
+    private lateinit var sensorBarView: SensorBarView
+    private lateinit var posGraphView: PositionGraphView
+    private lateinit var tvRobotState: TextView
+    private lateinit var tvPos: TextView
+    private lateinit var tvCross: TextView
+    private lateinit var btnCal: MaterialButton
+    private lateinit var paramContainer: LinearLayout
+    private lateinit var tvLog: TextView
+    private lateinit var logScroll: ScrollView
+
+    private val sliderMap = HashMap<String, Slider>()
+    private val sliderValMap = HashMap<String, TextView>()
+    private val spinnerMap = HashMap<String, Spinner>()
+    private var suppressUiEvents = false
+    private var calOn = false
+
+    // Scan dialog state
+    private val foundDevices = LinkedHashMap<String, BluetoothDevice>()
+    private val foundLabels = ArrayList<String>()
+    private val foundAddresses = ArrayList<String>()
+    private var scanAdapter: ArrayAdapter<String>? = null
+    private var scanDialog: AlertDialog? = null
+
+    private val permLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        if (results.values.all { it }) {
+            openScanDialog()
+        } else {
+            appendLog("Izin Bluetooth / Lokasi ditolak. Aktifkan izin di pengaturan aplikasi.")
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        ble = BleManager(this, this)
+
+        viewStatusDot = findViewById(R.id.viewStatusDot)
+        tvConnStatus = findViewById(R.id.tvConnStatus)
+        btnConnect = findViewById(R.id.btnConnect)
+        sensorBarView = findViewById(R.id.sensorBarView)
+        posGraphView = findViewById(R.id.posGraphView)
+        tvRobotState = findViewById(R.id.tvRobotState)
+        tvPos = findViewById(R.id.tvPos)
+        tvCross = findViewById(R.id.tvCross)
+        btnCal = findViewById(R.id.btnCal)
+        paramContainer = findViewById(R.id.paramContainer)
+        tvLog = findViewById(R.id.tvLog)
+        logScroll = findViewById(R.id.logScroll)
+
+        buildParameterUi()
+        sensorBarView.setThreshold(128)
+
+        btnConnect.setOnClickListener {
+            if (ble.isConnected) {
+                ble.disconnect()
+            } else {
+                requestPermsAndScan()
+            }
+        }
+
+        findViewById<MaterialButton>(R.id.btnRun).setOnClickListener { ble.sendLine("RUN") }
+        findViewById<MaterialButton>(R.id.btnStop).setOnClickListener { ble.sendLine("STOP") }
+        btnCal.setOnClickListener {
+            calOn = !calOn
+            ble.sendLine("CAL," + if (calOn) "1" else "0")
+            btnCal.text = if (calOn) "Selesai & Simpan" else "Mulai Kalibrasi"
+        }
+        findViewById<MaterialButton>(R.id.btnSave).setOnClickListener { ble.sendLine("SAVE") }
+        findViewById<MaterialButton>(R.id.btnGet).setOnClickListener { ble.sendLine("GET") }
+        findViewById<MaterialButton>(R.id.btnDef).setOnClickListener { ble.sendLine("DEF") }
+    }
+
+    override fun onDestroy() {
+        ble.stopScan()
+        ble.disconnect()
+        super.onDestroy()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun formatVal(v: Float, step: Float): String {
+        return when {
+            step < 0.05f -> String.format(Locale.US, "%.2f", v)
+            step < 1f -> String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
+            else -> v.roundToInt().toString()
+        }
+    }
+
+    private fun buildParameterUi() {
+        val textMain = ContextCompat.getColor(this, R.color.text_main)
+        val textMuted = ContextCompat.getColor(this, R.color.text_muted)
+
+        sections.forEach { (sectionTitle, params) ->
+            val header = TextView(this).apply {
+                text = sectionTitle
+                setTextColor(textMuted)
+                textSize = 13f
+                setPadding(0, dp(10), 0, dp(4))
+            }
+            paramContainer.addView(header)
+
+            params.forEach { p ->
+                val rowHeader = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                val lbl = TextView(this).apply {
+                    text = p.label
+                    setTextColor(textMuted)
+                    textSize = 13f
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val valTv = TextView(this).apply {
+                    text = if (p.options == null) formatVal(p.defaultVal, p.step) else ""
+                    setTextColor(textMain)
+                    textSize = 13f
+                }
+                rowHeader.addView(lbl)
+                rowHeader.addView(valTv)
+                paramContainer.addView(rowHeader)
+
+                if (p.options != null) {
+                    val spinner = Spinner(this).apply {
+                        adapter = ArrayAdapter(
+                            this@MainActivity,
+                            android.R.layout.simple_spinner_dropdown_item,
+                            p.options
+                        )
+                        setSelection(p.defaultVal.toInt().coerceIn(0, p.options.lastIndex))
+                        onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                                if (!suppressUiEvents) {
+                                    ble.sendLine("S,${p.key},$pos")
+                                }
+                            }
+                            override fun onNothingSelected(parent: AdapterView<*>?) {}
+                        }
+                    }
+                    spinnerMap[p.key] = spinner
+                    paramContainer.addView(spinner)
+                } else {
+                    val slider = Slider(this).apply {
+                        valueFrom = p.min
+                        valueTo = p.max
+                        stepSize = p.step
+                        value = p.defaultVal.coerceIn(p.min, p.max)
+                        addOnChangeListener { _, value, fromUser ->
+                            val formatted = formatVal(value, p.step)
+                            valTv.text = formatted
+                            if (p.key == "thr") {
+                                sensorBarView.setThreshold(value.roundToInt())
+                            }
+                            if (fromUser && !suppressUiEvents) {
+                                sendParamDebounced(p.key, formatted)
+                            }
+                        }
+                    }
+                    sliderMap[p.key] = slider
+                    sliderValMap[p.key] = valTv
+                    paramContainer.addView(slider)
+                }
+            }
+        }
+    }
+
+    private fun sendParamDebounced(key: String, valueStr: String) {
+        debounceMap[key]?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable { ble.sendLine("S,$key,$valueStr") }
+        debounceMap[key] = r
+        mainHandler.postDelayed(r, 120)
+    }
+
+    private fun applyParamFromRobot(key: String, rawVal: String) {
+        val f = rawVal.toFloatOrNull() ?: return
+        suppressUiEvents = true
+        try {
+            sliderMap[key]?.let { sl ->
+                val clamped = f.coerceIn(sl.valueFrom, sl.valueTo)
+                val step = sl.stepSize
+                val snapped = if (step > 0f) {
+                    val steps = ((clamped - sl.valueFrom) / step).roundToInt()
+                    (sl.valueFrom + steps * step).coerceIn(sl.valueFrom, sl.valueTo)
+                } else clamped
+                sl.value = snapped
+                sliderValMap[key]?.text = formatVal(snapped, step)
+                if (key == "thr") {
+                    sensorBarView.setThreshold(snapped.roundToInt())
+                }
+            }
+            spinnerMap[key]?.let { sp ->
+                val idx = f.roundToInt().coerceIn(0, (sp.adapter.count - 1).coerceAtLeast(0))
+                sp.setSelection(idx)
+            }
+        } finally {
+            suppressUiEvents = false
+        }
+    }
+
+    private fun requestPermsAndScan() {
+        val needed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        val missing = needed.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) {
+            openScanDialog()
+        } else {
+            permLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openScanDialog() {
+        if (!ble.isBluetoothEnabled()) {
+            appendLog("Bluetooth HP masih mati. Nyalakan Bluetooth terlebih dahulu.")
+            Toast.makeText(this, "Nyalakan Bluetooth terlebih dahulu", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        foundDevices.clear()
+        foundLabels.clear()
+        foundAddresses.clear()
+
+        val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, foundLabels)
+        scanAdapter = adapter
+
+        val listView = ListView(this).apply {
+            this.adapter = adapter
+            setOnItemClickListener { _, _, position, _ ->
+                if (position in foundAddresses.indices) {
+                    val dev = foundDevices[foundAddresses[position]]
+                    scanDialog?.dismiss()
+                    if (dev != null) ble.connect(dev)
+                }
+            }
+        }
+
+        scanDialog = AlertDialog.Builder(this)
+            .setTitle("Pilih Perangkat BLE (LineFollower)")
+            .setView(listView)
+            .setNegativeButton("Batal") { d, _ ->
+                ble.stopScan()
+                d.dismiss()
+            }
+            .setOnDismissListener { ble.stopScan() }
+            .show()
+
+        ble.startScan()
+        appendLog("Memindai perangkat BLE...")
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun onDeviceFound(device: BluetoothDevice, rssi: Int) {
+        val addr = device.address ?: return
+        val name = device.name
+        if (name.isNullOrBlank()) return
+        val label = "$name  ($rssi dBm)\n$addr"
+        if (!foundDevices.containsKey(addr)) {
+            foundDevices[addr] = device
+            if (name.contains("LineFollower", ignoreCase = true)) {
+                foundAddresses.add(0, addr)
+                foundLabels.add(0, label)
+            } else {
+                foundAddresses.add(addr)
+                foundLabels.add(label)
+            }
+            scanAdapter?.notifyDataSetChanged()
+        }
+    }
+
+    override fun onConnectionStateChanged(connected: Boolean, deviceName: String?) {
+        val dot = viewStatusDot.background as? GradientDrawable
+        dot?.setColor(ContextCompat.getColor(this, if (connected) R.color.ok else R.color.text_muted))
+        tvConnStatus.text = if (connected) "Terhubung: ${deviceName ?: "ESP32"}" else "Belum terhubung"
+        btnConnect.text = if (connected) "Putuskan" else "Hubungkan"
+    }
+
+    override fun onLineReceived(line: String) {
+        val f = line.split(",")
+        if (f.isEmpty()) return
+        when (f[0]) {
+            "T" -> {
+                if (f.size >= 5 && f[1].length == 16) {
+                    val hex = f[1]
+                    val vals = IntArray(8)
+                    for (i in 0 until 8) {
+                        vals[i] = hex.substring(i * 2, i * 2 + 2).toIntOrNull(16) ?: 0
+                    }
+                    val p = (f[2].toFloatOrNull() ?: 0f) / 1000f
+                    val st = f[3].toIntOrNull() ?: 0
+                    val cr = f[4]
+
+                    sensorBarView.updateSensors(vals, p)
+                    posGraphView.addPoint(p)
+                    tvPos.text = String.format(Locale.US, "Posisi: %.2f", p)
+                    tvRobotState.text = "Status: ${stateNames.getOrElse(st) { st.toString() }}"
+                    tvCross.text = "Silang: $cr"
+
+                    val isCal = (st == 6)
+                    if (isCal != calOn) {
+                        calOn = isCal
+                        btnCal.text = if (calOn) "Selesai & Simpan" else "Mulai Kalibrasi"
+                    }
+                }
+            }
+            "P" -> {
+                if (f.size >= 3) {
+                    applyParamFromRobot(f[1], f[2])
+                }
+            }
+            "OK", "ERR" -> appendLog(line)
+        }
+    }
+
+    override fun onLog(message: String) {
+        appendLog(message)
+    }
+
+    private fun appendLog(msg: String) {
+        tvLog.append("$msg\n")
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+}
