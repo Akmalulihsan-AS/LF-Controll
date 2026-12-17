@@ -17,7 +17,7 @@ class BleManager(
     private val listener: Listener
 ) {
     interface Listener {
-        fun onDeviceFound(device: BluetoothDevice, rssi: Int)
+        fun onDeviceFound(device: BluetoothDevice, rssi: Int, advertisedName: String?)
         fun onConnectionStateChanged(connected: Boolean, deviceName: String?)
         fun onLineReceived(line: String)
         fun onLog(message: String)
@@ -53,7 +53,8 @@ class BleManager(
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             val dev = result.device ?: return
-            mainHandler.post { listener.onDeviceFound(dev, result.rssi) }
+            val advName = result.scanRecord?.deviceName ?: dev.name
+            mainHandler.post { listener.onDeviceFound(dev, result.rssi, advName) }
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -88,10 +89,10 @@ class BleManager(
     }
 
     @SuppressLint("MissingPermission")
-    fun connect(device: BluetoothDevice) {
+    fun connect(device: BluetoothDevice, displayName: String? = null) {
         stopScan()
         disconnect()
-        connectedDeviceName = device.name ?: device.address
+        connectedDeviceName = displayName?.takeIf { it.isNotBlank() } ?: device.name ?: device.address
         listener.onLog("Menghubungkan ke $connectedDeviceName...")
         gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)

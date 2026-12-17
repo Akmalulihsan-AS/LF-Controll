@@ -17,6 +17,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.slider.Slider
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -42,6 +44,7 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
             ParamDef("base", "Kecepatan dasar %", 15f, 100f, 1f, 45f),
             ParamDef("max", "Kecepatan maksimum %", 15f, 100f, 1f, 80f),
             ParamDef("slow", "Pelambatan di tikungan", 0f, 1f, 0.05f, 0.4f),
+            ParamDef("sharp", "Ambang belok tajam (sensor)", 1.5f, 3.5f, 0.1f, 2.5f),
             ParamDef("minpwm", "PWM minimum motor %", 0f, 70f, 1f, 35f),
             ParamDef("trim", "Trim motor (+ kiri lebih cepat)", -20f, 20f, 1f, 0f)
         ),
@@ -87,6 +90,7 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
 
     // Scan dialog state
     private val foundDevices = LinkedHashMap<String, BluetoothDevice>()
+    private val foundNames = HashMap<String, String>()
     private val foundLabels = ArrayList<String>()
     private val foundAddresses = ArrayList<String>()
     private var scanAdapter: ArrayAdapter<String>? = null
@@ -123,6 +127,7 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
 
         buildParameterUi()
         sensorBarView.setThreshold(128)
+        appendLog("LF Tuner v1.1 siap (18 parameter).")
 
         btnConnect.setOnClickListener {
             if (ble.isConnected) {
@@ -251,10 +256,18 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
                 val clamped = f.coerceIn(sl.valueFrom, sl.valueTo)
                 val step = sl.stepSize
                 val snapped = if (step > 0f) {
-                    val steps = ((clamped - sl.valueFrom) / step).roundToInt()
-                    (sl.valueFrom + steps * step).coerceIn(sl.valueFrom, sl.valueTo)
+                    val bdFrom = BigDecimal(sl.valueFrom.toString())
+                    val bdStep = BigDecimal(step.toString())
+                    val bdVal = BigDecimal(clamped.toString())
+                    val steps = bdVal.subtract(bdFrom)
+                        .divide(bdStep, 0, RoundingMode.HALF_UP)
+                    bdFrom.add(bdStep.multiply(steps)).toFloat().coerceIn(sl.valueFrom, sl.valueTo)
                 } else clamped
-                sl.value = snapped
+                try {
+                    sl.value = snapped
+                } catch (_: IllegalStateException) {
+                    sl.value = sl.valueFrom
+                }
                 sliderValMap[key]?.text = formatVal(snapped, step)
                 if (key == "thr") {
                     sensorBarView.setThreshold(snapped.roundToInt())
@@ -294,6 +307,7 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         }
 
         foundDevices.clear()
+        foundNames.clear()
         foundLabels.clear()
         foundAddresses.clear()
 
@@ -304,9 +318,11 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
             this.adapter = adapter
             setOnItemClickListener { _, _, position, _ ->
                 if (position in foundAddresses.indices) {
-                    val dev = foundDevices[foundAddresses[position]]
+                    val addr = foundAddresses[position]
+                    val dev = foundDevices[addr]
+                    val devName = foundNames[addr]
                     scanDialog?.dismiss()
-                    if (dev != null) ble.connect(dev)
+                    if (dev != null) ble.connect(dev, devName)
                 }
             }
         }
@@ -326,13 +342,14 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
     }
 
     @SuppressLint("MissingPermission")
-    override fun onDeviceFound(device: BluetoothDevice, rssi: Int) {
+    override fun onDeviceFound(device: BluetoothDevice, rssi: Int, advertisedName: String?) {
         val addr = device.address ?: return
-        val name = device.name
+        val name = advertisedName?.takeIf { it.isNotBlank() } ?: device.name
         if (name.isNullOrBlank()) return
         val label = "$name  ($rssi dBm)\n$addr"
         if (!foundDevices.containsKey(addr)) {
             foundDevices[addr] = device
+            foundNames[addr] = name
             if (name.contains("LineFollower", ignoreCase = true)) {
                 foundAddresses.add(0, addr)
                 foundLabels.add(0, label)
