@@ -57,6 +57,7 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
             ParamDef("mode", "Mode", defaultVal = 1f, options = listOf("Ikuti garis saja", "Misi lengkap")),
             ParamDef("dir", "Arah putar balik (W)", defaultVal = 1f, options = listOf("Kiri", "Kanan")),
             ParamDef("wait", "Lama berhenti di Base (detik)", 0f, 10f, 1f, 0f),
+            ParamDef("junc", "Sensor aktif untuk simpang (jumlah)", 4f, 8f, 1f, 5f),
             ParamDef("turn", "Kecepatan belok %", 15f, 100f, 1f, 50f),
             ParamDef("adv", "Maju sebelum belok (ms)", 0f, 600f, 10f, 150f),
             ParamDef("blank", "Jeda deteksi (ms)", 50f, 1000f, 10f, 300f)
@@ -156,7 +157,7 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         buildSensorMapUi()
         buildParameterUi()
         sensorBarView.setThreshold(128)
-        appendLog("LF Tuner v1.2 siap (18 parameter, aturan simpang & urutan sensor).")
+        appendLog("LF Tuner v1.3 siap (19 parameter, aturan tetap di firmware).")
 
         btnConnect.setOnClickListener {
             if (ble.isConnected) {

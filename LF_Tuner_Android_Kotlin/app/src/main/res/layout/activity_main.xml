@@ -253,8 +253,8 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="10dp"
-                android:text="Aturan Persimpangan"
+                android:layout_marginBottom="6dp"
+                android:text="Aturan Persimpangan (tetap di firmware)"
                 android:textColor="@color/text_main"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -263,7 +263,8 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
-                android:orientation="horizontal">
+                android:orientation="horizontal"
+                android:visibility="gone">
 
                 <EditText
                     android:id="@+id/etSeq"
@@ -297,8 +298,8 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                android:text="Satu huruf per persimpangan yang dilewati, berurutan: L = belok kiri, R = belok kanan, S = lurus, W = berhenti di Base lalu putar balik, F = selesai. Bawaan LRWLRF. Mode harus Misi lengkap."
+                android:layout_marginTop="0dp"
+                android:text="Pergi, simpang 1 sampai 8: R R L L R R L L. Simpang 9: berhenti di Base lalu putar balik. Pulang (dicerminkan): L L R R L L R R, simpang 9 berhenti total. Ubah di RULE_GO dan RULE_BACK pada main.cpp. Mode harus Misi lengkap."
                 android:textColor="@color/text_muted"
                 android:textSize="12sp" />
         </LinearLayout>
