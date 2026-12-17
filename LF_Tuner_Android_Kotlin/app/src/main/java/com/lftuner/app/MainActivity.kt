@@ -55,15 +55,24 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         ),
         "Misi" to listOf(
             ParamDef("mode", "Mode", defaultVal = 1f, options = listOf("Ikuti garis saja", "Misi lengkap")),
-            ParamDef("dir", "Arah belok di T", defaultVal = 1f, options = listOf("Kiri", "Kanan")),
-            ParamDef("cross", "Jumlah garis silang", 0f, 6f, 1f, 3f),
+            ParamDef("dir", "Arah putar balik (W)", defaultVal = 1f, options = listOf("Kiri", "Kanan")),
+            ParamDef("wait", "Lama berhenti di Base (detik)", 0f, 10f, 1f, 0f),
             ParamDef("turn", "Kecepatan belok %", 15f, 100f, 1f, 50f),
             ParamDef("adv", "Maju sebelum belok (ms)", 0f, 600f, 10f, 150f),
             ParamDef("blank", "Jeda deteksi (ms)", 50f, 1000f, 10f, 300f)
         )
     )
 
-    private val stateNames = arrayOf("IDLE", "SIAP", "IKUTI GARIS", "SIMPANG", "BELOK", "SELESAI", "KALIBRASI")
+    private val stateNames = arrayOf(
+        "IDLE",
+        "SIAP",
+        "IKUTI GARIS",
+        "SIMPANG",
+        "BELOK",
+        "SELESAI",
+        "TUNGGU BASE",
+        "KALIBRASI"
+    )
 
     private lateinit var ble: BleManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -78,6 +87,12 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
     private lateinit var tvPos: TextView
     private lateinit var tvCross: TextView
     private lateinit var btnCal: MaterialButton
+    private lateinit var etSeq: EditText
+    private lateinit var btnSendSeq: MaterialButton
+    private lateinit var mapContainer: LinearLayout
+    private lateinit var btnMapWizard: MaterialButton
+    private lateinit var btnMapSend: MaterialButton
+    private lateinit var tvMapNote: TextView
     private lateinit var paramContainer: LinearLayout
     private lateinit var tvLog: TextView
     private lateinit var logScroll: ScrollView
@@ -85,8 +100,15 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
     private val sliderMap = HashMap<String, Slider>()
     private val sliderValMap = HashMap<String, TextView>()
     private val spinnerMap = HashMap<String, Spinner>()
+    private val mapSpinners = ArrayList<Spinner>(8)
     private var suppressUiEvents = false
     private var calOn = false
+
+    // Sensor mapping state
+    private val mapOrder = IntArray(8) { it }
+    private val lastSensor = IntArray(8) { 0 }
+    private var wizardIdx = -1
+    private val wizardFound = ArrayList<Int>(8)
 
     // Scan dialog state
     private val foundDevices = LinkedHashMap<String, BluetoothDevice>()
@@ -121,13 +143,20 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         tvPos = findViewById(R.id.tvPos)
         tvCross = findViewById(R.id.tvCross)
         btnCal = findViewById(R.id.btnCal)
+        etSeq = findViewById(R.id.etSeq)
+        btnSendSeq = findViewById(R.id.btnSendSeq)
+        mapContainer = findViewById(R.id.mapContainer)
+        btnMapWizard = findViewById(R.id.btnMapWizard)
+        btnMapSend = findViewById(R.id.btnMapSend)
+        tvMapNote = findViewById(R.id.tvMapNote)
         paramContainer = findViewById(R.id.paramContainer)
         tvLog = findViewById(R.id.tvLog)
         logScroll = findViewById(R.id.logScroll)
 
+        buildSensorMapUi()
         buildParameterUi()
         sensorBarView.setThreshold(128)
-        appendLog("LF Tuner v1.1 siap (18 parameter).")
+        appendLog("LF Tuner v1.2 siap (18 parameter, aturan simpang & urutan sensor).")
 
         btnConnect.setOnClickListener {
             if (ble.isConnected) {
@@ -147,6 +176,64 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         findViewById<MaterialButton>(R.id.btnSave).setOnClickListener { ble.sendLine("SAVE") }
         findViewById<MaterialButton>(R.id.btnGet).setOnClickListener { ble.sendLine("GET") }
         findViewById<MaterialButton>(R.id.btnDef).setOnClickListener { ble.sendLine("DEF") }
+
+        btnSendSeq.setOnClickListener {
+            val cleaned = etSeq.text.toString()
+                .uppercase(Locale.US)
+                .replace(Regex("[^LRSWF]"), "")
+            etSeq.setText(cleaned)
+            etSeq.setSelection(cleaned.length)
+            if (cleaned.isNotEmpty()) {
+                ble.sendLine("SEQ,$cleaned")
+                appendLog("Kirim aturan: $cleaned")
+            } else {
+                appendLog("Aturan kosong. Gunakan huruf L, R, S, W, atau F.")
+            }
+        }
+
+        btnMapSend.setOnClickListener {
+            val m = IntArray(8) { i -> mapSpinners[i].selectedItemPosition }
+            if (m.toSet().size < 8) {
+                tvMapNote.text = "Tiap posisi harus punya nomor yang berbeda."
+                return@setOnClickListener
+            }
+            m.copyInto(mapOrder)
+            ble.sendLine("MAP," + m.joinToString(","))
+            tvMapNote.text = "Urutan dikirim: " + m.joinToString(" ") { "A$it" }
+        }
+
+        btnMapWizard.setOnClickListener {
+            if (!ble.isConnected) {
+                appendLog("Hubungkan robot dulu")
+                return@setOnClickListener
+            }
+            if (wizardIdx < 0) {
+                wizardIdx = 0
+                wizardFound.clear()
+                ble.sendLine("MAP,0,1,2,3,4,5,6,7")
+                updateWizardMsg()
+                return@setOnClickListener
+            }
+            val ordered = (0 until 8).sortedByDescending { lastSensor[it] }
+            val bestCh = ordered[0]
+            val secondCh = ordered[1]
+            if (lastSensor[bestCh] - lastSensor[secondCh] < 40 || wizardFound.contains(bestCh)) {
+                tvMapNote.text = "Belum jelas. Pastikan hanya satu sensor yang di atas selotip hitam, lalu tekan Catat lagi."
+                return@setOnClickListener
+            }
+            wizardFound.add(bestCh)
+            wizardIdx++
+            if (wizardIdx == 8) {
+                for (i in 0 until 8) mapOrder[i] = wizardFound[i]
+                wizardIdx = -1
+                updateMapSpinners()
+                ble.sendLine("MAP," + mapOrder.joinToString(","))
+                btnMapWizard.text = "Deteksi otomatis"
+                tvMapNote.text = "Urutan tersimpan: " + mapOrder.joinToString(" ") { "A$it" }
+            } else {
+                updateWizardMsg()
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -163,6 +250,72 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
             step < 1f -> String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
             else -> v.roundToInt().toString()
         }
+    }
+
+    private fun buildSensorMapUi() {
+        val textMuted = ContextCompat.getColor(this, R.color.text_muted)
+        val channelOptions = (0 until 8).map { "A$it" }
+        mapSpinners.clear()
+
+        for (row in 0 until 4) {
+            val rowLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                if (row > 0) setPadding(0, dp(6), 0, 0)
+            }
+            for (col in 0 until 2) {
+                val idx = row * 2 + col
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (col == 0) marginEnd = dp(6) else marginStart = dp(6)
+                    }
+                }
+                val suffix = when (idx) {
+                    0 -> " (kiri)"
+                    7 -> " (kanan)"
+                    else -> ""
+                }
+                val lbl = TextView(this).apply {
+                    text = "Posisi ${idx + 1}$suffix"
+                    setTextColor(textMuted)
+                    textSize = 12f
+                }
+                val spinner = Spinner(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    adapter = ArrayAdapter(
+                        this@MainActivity,
+                        android.R.layout.simple_spinner_dropdown_item,
+                        channelOptions
+                    )
+                    setSelection(mapOrder[idx])
+                }
+                cell.addView(lbl)
+                cell.addView(spinner)
+                rowLayout.addView(cell)
+                mapSpinners.add(spinner)
+            }
+            mapContainer.addView(rowLayout)
+        }
+    }
+
+    private fun updateMapSpinners() {
+        for (i in 0 until minOf(8, mapSpinners.size)) {
+            mapSpinners[i].setSelection(mapOrder[i].coerceIn(0, 7))
+        }
+    }
+
+    private fun updateWizardMsg() {
+        btnMapWizard.text = "Catat"
+        tvMapNote.text = "Taruh potongan selotip hitam kecil (±1 cm) di bawah sensor ke-${wizardIdx + 1} dari kiri, lalu tekan Catat ($wizardIdx/8)"
+    }
+
+    private fun resetWizard() {
+        wizardIdx = -1
+        wizardFound.clear()
+        btnMapWizard.text = "Deteksi otomatis"
     }
 
     private fun buildParameterUi() {
@@ -366,6 +519,9 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         dot?.setColor(ContextCompat.getColor(this, if (connected) R.color.ok else R.color.text_muted))
         tvConnStatus.text = if (connected) "Terhubung: ${deviceName ?: "ESP32"}" else "Belum terhubung"
         btnConnect.text = if (connected) "Putuskan" else "Hubungkan"
+        if (!connected && wizardIdx >= 0) {
+            resetWizard()
+        }
     }
 
     override fun onLineReceived(line: String) {
@@ -377,7 +533,9 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
                     val hex = f[1]
                     val vals = IntArray(8)
                     for (i in 0 until 8) {
-                        vals[i] = hex.substring(i * 2, i * 2 + 2).toIntOrNull(16) ?: 0
+                        val v = hex.substring(i * 2, i * 2 + 2).toIntOrNull(16) ?: 0
+                        vals[i] = v
+                        lastSensor[i] = v
                     }
                     val p = (f[2].toFloatOrNull() ?: 0f) / 1000f
                     val st = f[3].toIntOrNull() ?: 0
@@ -387,9 +545,9 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
                     posGraphView.addPoint(p)
                     tvPos.text = String.format(Locale.US, "Posisi: %.2f", p)
                     tvRobotState.text = "Status: ${stateNames.getOrElse(st) { st.toString() }}"
-                    tvCross.text = "Silang: $cr"
+                    tvCross.text = "Simpang ke: $cr"
 
-                    val isCal = (st == 6)
+                    val isCal = (st == 7)
                     if (isCal != calOn) {
                         calOn = isCal
                         btnCal.text = if (calOn) "Selesai & Simpan" else "Mulai Kalibrasi"
@@ -400,6 +558,21 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
                 if (f.size >= 3) {
                     applyParamFromRobot(f[1], f[2])
                 }
+            }
+            "M" -> {
+                if (f.size >= 9) {
+                    for (i in 0 until 8) {
+                        mapOrder[i] = (f[i + 1].trim().toIntOrNull() ?: i).coerceIn(0, 7)
+                    }
+                    updateMapSpinners()
+                }
+            }
+            "Q" -> {
+                val seq = if (f.size >= 2) {
+                    f[1].trim().uppercase(Locale.US).replace(Regex("[^LRSWF]"), "")
+                } else ""
+                etSeq.setText(seq)
+                etSeq.setSelection(seq.length)
             }
             "OK", "ERR" -> appendLog(line)
         }
