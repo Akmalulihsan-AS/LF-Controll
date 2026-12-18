@@ -4,12 +4,17 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputFilter
+import android.text.InputType
 import android.text.TextUtils
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
@@ -34,6 +39,12 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         val step: Float = 1f,
         val defaultVal: Float = 0f,
         val options: List<String>? = null
+    )
+
+    private data class JuncRow(
+        val container: LinearLayout,
+        val spinner: Spinner,
+        val timerEdit: EditText
     )
 
     private val sections: List<Pair<String, List<ParamDef>>> = listOf(
@@ -78,19 +89,19 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
     )
 
     private val actionCodes = listOf("L", "R", "S", "W", "F")
-    private val actionShortLabels = listOf(
-        "L - Kiri",
-        "R - Kanan",
-        "S - Lurus",
-        "W - Base + balik",
-        "F - Selesai"
-    )
-    private val actionFullLabels = listOf(
+    private val actionLabels = listOf(
         "L - Belok kiri",
         "R - Belok kanan",
         "S - Lurus",
         "W - Berhenti di Base, putar balik",
         "F - Selesai (berhenti)"
+    )
+    private val actionClosedLabels = listOf(
+        "L - Belok kiri",
+        "R - Belok kanan",
+        "S - Lurus",
+        "W - Base, putar balik",
+        "F - Selesai"
     )
     private val modePlanOptions = listOf("Ikuti garis saja", "Misi (pakai rencana simpang)")
     private val defaultGo = "RRLLRRLLW"
@@ -109,6 +120,7 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
     private lateinit var tvRobotState: TextView
     private lateinit var tvPos: TextView
     private lateinit var tvCross: TextView
+    private lateinit var tvTime: TextView
     private lateinit var btnCal: MaterialButton
 
     private lateinit var spModePlan: Spinner
@@ -132,12 +144,10 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
     private val spinnerMap = HashMap<String, Spinner>()
     private val mapSpinners = ArrayList<Spinner>(8)
 
-    private val goRows = ArrayList<LinearLayout>()
-    private val goCells = ArrayList<View>(maxJunc)
-    private val goSpinners = ArrayList<Spinner>(maxJunc)
-    private val backRows = ArrayList<LinearLayout>()
-    private val backCells = ArrayList<View>(maxJunc)
-    private val backSpinners = ArrayList<Spinner>(maxJunc)
+    private val juncRows = arrayOf(ArrayList<JuncRow>(maxJunc), ArrayList<JuncRow>(maxJunc))
+    private val qs = arrayOfNulls<List<String>>(2)
+    private var curRowView: LinearLayout? = null
+    private lateinit var curBorderDrawable: GradientDrawable
 
     private var suppressUiEvents = false
     private var currentMode = 1
@@ -181,6 +191,7 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         tvRobotState = findViewById(R.id.tvRobotState)
         tvPos = findViewById(R.id.tvPos)
         tvCross = findViewById(R.id.tvCross)
+        tvTime = findViewById(R.id.tvTime)
         btnCal = findViewById(R.id.btnCal)
 
         spModePlan = findViewById(R.id.spModePlan)
@@ -199,12 +210,19 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         tvLog = findViewById(R.id.tvLog)
         logScroll = findViewById(R.id.logScroll)
 
+        curBorderDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(6).toFloat()
+            setColor(Color.TRANSPARENT)
+            setStroke(dp(2), ContextCompat.getColor(this@MainActivity, R.color.accent))
+        }
+
         buildJunctionPlanUi()
         buildSensorMapUi()
         buildParameterUi()
         syncModeUi(currentMode, sendToRobot = false)
         sensorBarView.setThreshold(128)
-        appendLog("LF Tuner v1.4 siap (19 parameter, rencana pergi-pulang & urutan sensor).")
+        appendLog("LF Tuner v1.5 siap (19 parameter, timer per simpang & waktu lari).")
 
         btnConnect.setOnClickListener {
             if (ble.isConnected) {
@@ -225,20 +243,37 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         findViewById<MaterialButton>(R.id.btnGet).setOnClickListener { ble.sendLine("GET") }
         findViewById<MaterialButton>(R.id.btnDef).setOnClickListener { ble.sendLine("DEF") }
 
-        btnSeqReset.setOnClickListener { setSeq(defaultGo, defaultBack) }
+        btnSeqReset.setOnClickListener {
+            val gDef = defaultGo.map { "${it}0" }
+            val bDef = defaultBack.map { "${it}0" }
+            setPlan(gDef, bDef)
+        }
+
         btnSeqSend.setOnClickListener {
             if (!ble.isConnected) {
                 appendLog("Hubungkan robot dulu")
                 return@setOnClickListener
             }
             val n = (spNumJunc.selectedItemPosition + 1).coerceIn(1, maxJunc)
-            val g = (0 until n).joinToString("") { actionCodes[goSpinners[it].selectedItemPosition] }
-            val b = (0 until n).joinToString("") { actionCodes[backSpinners[it].selectedItemPosition] }
-            if (!g.contains('W')) {
+            val hasW = (0 until n).any { actionCodes[juncRows[0][it].spinner.selectedItemPosition] == "W" }
+            if (!hasW) {
                 appendLog("Peringatan: jalan pergi tanpa W, robot tidak akan putar balik ke jalan pulang")
             }
-            ble.sendLine("SEQ,$g,$b")
-            appendLog("Kirim rencana: pergi=$g, pulang=$b")
+            val sentSummary = ArrayList<String>(2)
+            for (leg in 0..1) {
+                val tokens = (0 until n).map { i ->
+                    val r = juncRows[leg][i]
+                    val act = actionCodes[r.spinner.selectedItemPosition]
+                    val rawMs = r.timerEdit.text.toString().trim().toIntOrNull() ?: 0
+                    val cs = (rawMs.coerceIn(0, 990) / 10.0).roundToInt().coerceIn(0, 99)
+                    r.timerEdit.setText((cs * 10).toString())
+                    "$act$cs"
+                }
+                val cmd = "SQ,$leg," + tokens.joinToString(",")
+                ble.sendLine(cmd)
+                sentSummary.add(tokens.joinToString(","))
+            }
+            appendLog("Kirim rencana: pergi=[${sentSummary[0]}], pulang=[${sentSummary[1]}]")
         }
 
         btnMapSend.setOnClickListener {
@@ -307,70 +342,89 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         return object : ArrayAdapter<String>(
             this,
             android.R.layout.simple_spinner_item,
-            actionFullLabels
+            actionLabels
         ) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val tv = super.getView(position, convertView, parent) as TextView
-                tv.text = actionShortLabels.getOrElse(position) { actionFullLabels[position] }
+                tv.text = actionClosedLabels.getOrElse(position) { actionLabels[position] }
                 tv.setTextColor(textMain)
                 tv.textSize = 13f
                 tv.maxLines = 1
                 tv.ellipsize = TextUtils.TruncateAt.END
                 return tv
             }
-
-            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
-                return super.getDropDownView(position, convertView, parent)
-            }
         }.apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
     }
 
-    private fun buildJunctionGrid(
-        host: LinearLayout,
-        rowList: ArrayList<LinearLayout>,
-        cellList: ArrayList<View>,
-        spinnerList: ArrayList<Spinner>
-    ) {
+    private fun buildJunctionList(host: LinearLayout, leg: Int) {
+        val textMain = ContextCompat.getColor(this, R.color.text_main)
         val textMuted = ContextCompat.getColor(this, R.color.text_muted)
-        rowList.clear()
-        cellList.clear()
-        spinnerList.clear()
+        juncRows[leg].clear()
 
-        for (row in 0 until (maxJunc / 2)) {
-            val rowLayout = LinearLayout(this).apply {
+        for (i in 0 until maxJunc) {
+            val container = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(6), dp(5), dp(6), dp(5))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(4)
+                }
+            }
+
+            val labelRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                if (row > 0) setPadding(0, dp(6), 0, 0)
             }
-            for (col in 0 until 2) {
-                val idx = row * 2 + col
-                val cell = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        if (col == 0) marginEnd = dp(6) else marginStart = dp(6)
-                    }
-                }
-                val lbl = TextView(this).apply {
-                    text = "Simpang ${idx + 1}"
-                    setTextColor(textMuted)
-                    textSize = 12f
-                }
-                val spinner = Spinner(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    )
-                    adapter = makeActionAdapter()
-                }
-                cell.addView(lbl)
-                cell.addView(spinner)
-                rowLayout.addView(cell)
-                cellList.add(cell)
-                spinnerList.add(spinner)
+            val lbl = TextView(this).apply {
+                text = "Simpang ${i + 1}"
+                setTextColor(textMuted)
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
-            host.addView(rowLayout)
-            rowList.add(rowLayout)
+            val hintLbl = TextView(this).apply {
+                text = "aksi | timer ms"
+                setTextColor(textMuted)
+                textSize = 11f
+            }
+            labelRow.addView(lbl)
+            labelRow.addView(hintLbl)
+
+            val controlRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(2), 0, 0)
+            }
+            val spinner = Spinner(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                adapter = makeActionAdapter()
+            }
+            val timerEdit = EditText(this).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(82), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    marginStart = dp(8)
+                }
+                setBackgroundResource(R.drawable.bg_inset)
+                setTextColor(textMain)
+                setHintTextColor(textMuted)
+                textSize = 14f
+                gravity = Gravity.CENTER_HORIZONTAL
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_NUMBER
+                filters = arrayOf(InputFilter.LengthFilter(3))
+                hint = "0"
+                setText("0")
+                setPadding(dp(6), dp(7), dp(6), dp(7))
+            }
+
+            controlRow.addView(spinner)
+            controlRow.addView(timerEdit)
+            container.addView(labelRow)
+            container.addView(controlRow)
+            host.addView(container)
+            juncRows[leg].add(JuncRow(container, spinner, timerEdit))
         }
     }
 
@@ -403,45 +457,60 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        buildJunctionGrid(goContainer, goRows, goCells, goSpinners)
-        buildJunctionGrid(backContainer, backRows, backCells, backSpinners)
-        setSeq(defaultGo, defaultBack)
+        buildJunctionList(goContainer, 0)
+        buildJunctionList(backContainer, 1)
+        setPlan(defaultGo.map { "${it}0" }, defaultBack.map { "${it}0" })
     }
 
     private fun showJunctionCount(n: Int) {
         val count = n.coerceIn(1, maxJunc)
-        for (row in goRows.indices) {
-            val vis = if (row * 2 >= count) View.GONE else View.VISIBLE
-            goRows[row].visibility = vis
-            backRows[row].visibility = vis
+        for (leg in 0..1) {
+            for (i in 0 until maxJunc) {
+                juncRows[leg][i].container.visibility = if (i < count) View.VISIBLE else View.GONE
+            }
         }
-        for (i in 0 until maxJunc) {
-            val vis = if (i < count) View.VISIBLE else View.INVISIBLE
-            goCells[i].visibility = vis
-            backCells[i].visibility = vis
+        if (curRowView?.visibility == View.GONE) {
+            markCur(0, 0, false)
         }
     }
 
-    private fun setSeq(gRaw: String, bRaw: String) {
-        val g = gRaw.uppercase(Locale.US).replace(Regex("[^LRSWF]"), "")
-        val b = bRaw.uppercase(Locale.US).replace(Regex("[^LRSWF]"), "")
-        val n = maxOf(g.length, b.length).coerceIn(1, maxJunc)
+    private fun setLeg(leg: Int, tokens: List<String>) {
+        val defaultIdx = actionCodes.indexOf("S").coerceAtLeast(0)
+        for (i in 0 until maxJunc) {
+            val tok = tokens.getOrNull(i)?.trim()?.uppercase(Locale.US).orEmpty().ifEmpty { "S0" }
+            val act = tok.firstOrNull()?.toString() ?: "S"
+            val actIdx = actionCodes.indexOf(act).let { if (it >= 0) it else defaultIdx }
+            val timerCs = tok.drop(1).toIntOrNull()?.coerceIn(0, 99) ?: 0
+            val r = juncRows[leg][i]
+            r.spinner.setSelection(actIdx)
+            r.timerEdit.setText((timerCs * 10).toString())
+        }
+    }
+
+    private fun setPlan(goTokens: List<String>, backTokens: List<String>) {
+        val n = maxOf(goTokens.size, backTokens.size).coerceIn(1, maxJunc)
         val prevSuppress = suppressUiEvents
         suppressUiEvents = true
         try {
             spNumJunc.setSelection(n - 1)
-            val defaultIdx = actionCodes.indexOf("S").coerceAtLeast(0)
-            for (i in 0 until maxJunc) {
-                val gc = g.getOrNull(i)?.toString()
-                val bc = b.getOrNull(i)?.toString()
-                val gi = if (gc != null) actionCodes.indexOf(gc) else defaultIdx
-                val bi = if (bc != null) actionCodes.indexOf(bc) else defaultIdx
-                goSpinners[i].setSelection(if (gi >= 0) gi else defaultIdx)
-                backSpinners[i].setSelection(if (bi >= 0) bi else defaultIdx)
-            }
+            qs[0] = goTokens
+            qs[1] = backTokens
+            setLeg(0, goTokens)
+            setLeg(1, backTokens)
             showJunctionCount(n)
         } finally {
             suppressUiEvents = prevSuppress
+        }
+    }
+
+    private fun markCur(leg: Int, idx: Int, on: Boolean) {
+        curRowView?.background = null
+        curRowView = null
+        if (!on || leg !in 0..1 || idx !in 0 until maxJunc) return
+        val target = juncRows[leg][idx].container
+        if (target.visibility == View.VISIBLE) {
+            target.background = curBorderDrawable
+            curRowView = target
         }
     }
 
@@ -748,8 +817,9 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         dot?.setColor(ContextCompat.getColor(this, if (connected) R.color.ok else R.color.text_muted))
         tvConnStatus.text = if (connected) "Terhubung: ${deviceName ?: "ESP32"}" else "Belum terhubung"
         btnConnect.text = if (connected) "Putuskan" else "Hubungkan"
-        if (!connected && wizardIdx >= 0) {
-            resetWizard()
+        if (!connected) {
+            markCur(0, 0, false)
+            if (wizardIdx >= 0) resetWizard()
         }
     }
 
@@ -767,14 +837,24 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
                         lastSensor[i] = v
                     }
                     val p = (f[2].toFloatOrNull() ?: 0f) / 1000f
-                    val st = f[3].toIntOrNull() ?: 0
-                    val cr = f[4]
+                    val st = f[3].trim().toIntOrNull() ?: 0
+                    val crStr = f[4].trim()
+                    val crIdx = crStr.toIntOrNull() ?: 0
+                    val leg = if (f.size >= 6) f[5].trim().toIntOrNull() ?: 0 else 0
 
                     sensorBarView.updateSensors(vals, p)
                     posGraphView.addPoint(p)
                     tvPos.text = String.format(Locale.US, "Posisi: %.2f", p)
                     tvRobotState.text = "Status: ${stateNames.getOrElse(st) { st.toString() }}"
-                    tvCross.text = "Simpang ke: $cr"
+                    tvCross.text = "Simpang ke: $crStr"
+                    if (f.size >= 7) {
+                        val tenths = f[6].trim().toFloatOrNull()
+                        if (tenths != null) {
+                            tvTime.text = String.format(Locale.US, "Waktu: %.1f s", tenths / 10f)
+                        }
+                    }
+
+                    markCur(leg, crIdx, st in 1..6 && st != 5)
 
                     val isCal = (st == 7)
                     if (isCal != calOn) {
@@ -797,8 +877,20 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
                 }
             }
             "Q" -> {
-                if (f.size >= 3 && f[1].isNotBlank() && f[2].isNotBlank()) {
-                    setSeq(f[1].trim(), f[2].trim())
+                if (f.size >= 2 && (f[1].trim() == "0" || f[1].trim() == "1")) {
+                    val leg = f[1].trim().toInt()
+                    val tokens = f.drop(2).map { it.trim() }.filter { it.isNotEmpty() }
+                    qs[leg] = tokens
+                    setLeg(leg, tokens)
+                    val n = maxOf(qs[0]?.size ?: 0, qs[1]?.size ?: 0).coerceIn(1, maxJunc)
+                    val prevSuppress = suppressUiEvents
+                    suppressUiEvents = true
+                    try {
+                        spNumJunc.setSelection(n - 1)
+                    } finally {
+                        suppressUiEvents = prevSuppress
+                    }
+                    showJunctionCount(n)
                 }
             }
             "OK", "ERR" -> appendLog(line)
