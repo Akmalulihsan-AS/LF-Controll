@@ -24,6 +24,6 @@ kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
-```[cite: 25]
+[cite: 25]
 
 Setelah file itu ditambahkan dan di-push ulang, jalankan lagi workflow-nya. Jika nanti muncul error terkait versi Gradle, ubah `gradle-version` di file workflow kamu dari `8.9` ke `8.11.1`[cite: 24].
