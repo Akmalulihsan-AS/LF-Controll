@@ -1,0 +1,14 @@
+diff --git a/app/src/main/java/id/laprax/linefollower/PlanStore.kt b/app/src/main/java/id/laprax/linefollower/PlanStore.kt
+index 720f246..9e2d49a 100644
+--- a/app/src/main/java/id/laprax/linefollower/PlanStore.kt
++++ b/app/src/main/java/id/laprax/linefollower/PlanStore.kt
+@@ -25,7 +25,8 @@ class PlanStore(context: Context) {
+             buildList {
+                 for (i in 0 until arr.length()) {
+                     val o = arr.optJSONObject(i) ?: continue
+-                    val id = o.optString("id").ifBlank { continue }
++                    val id = o.optString("id")
++                    if (id.isBlank()) continue
+                     val name = o.optString("name").ifBlank { "Plan ${i + 1}" }
+                     val side = o.optString("side", "R").firstOrNull() ?: 'R'
+                     val routeStr = o.optString("route", "")

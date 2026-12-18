@@ -1,0 +1,90 @@
+diff --git a/app/src/main/java/id/laprax/linefollower/LfViewModel.kt b/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
+index 36703b6..778d529 100644
+--- a/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
++++ b/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
+@@ -139,6 +139,22 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+         ble.send(Protocol.base(base))
+     }
+ 
++    fun saveTuningAndBase(kp: Float, ki: Float, kd: Float, base: Int) {
++        if (!_state.value.connected) {
++            note("Belum terhubung")
++            return
++        }
++        pendingBase = base
++        ble.send(Protocol.tuning(kp, ki, kd))
++        ble.send(Protocol.base(base))
++        ble.send(Protocol.saveTuning())
++    }
++
++    fun resetTuning() {
++        pendingBase = null
++        send(Protocol.resetTuning())
++    }
++
+     // -------------------------------------------------------------- event
+ 
+     private fun send(command: String) {
+diff --git a/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt b/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt
+index 9d59260..a6c63d7 100644
+--- a/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt
++++ b/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt
+@@ -92,6 +92,10 @@ object Protocol {
+ 
+     fun saveRoute() = "route save"
+ 
++    fun saveTuning() = "p save"
++
++    fun resetTuning() = "p reset"
++
+     private fun fmt(v: Float): String {
+         // Tiga desimal cukup; hindari notasi ilmiah untuk nilai kecil.
+         val s = String.format(java.util.Locale.US, "%.3f", v)
+diff --git a/app/src/main/java/id/laprax/linefollower/ui/App.kt b/app/src/main/java/id/laprax/linefollower/ui/App.kt
+index fd4ceba..70e1211 100644
+--- a/app/src/main/java/id/laprax/linefollower/ui/App.kt
++++ b/app/src/main/java/id/laprax/linefollower/ui/App.kt
+@@ -1226,18 +1226,40 @@ private fun TuneTab(state: LfViewModel.UiState, vm: LfViewModel) {
+         }
+ 
+         Button(
+-            onClick = { vm.applyTuningAndBase(kp, ki, kd, base.toInt()) },
++            onClick = { vm.saveTuningAndBase(kp, ki, kd, base.toInt()) },
+             modifier = Modifier
+                 .fillMaxWidth()
+                 .height(48.dp),
+             enabled = state.connected,
+             shape = MaterialTheme.shapes.medium,
+         ) {
+-            Text("Kirim ke Robot", fontWeight = FontWeight.SemiBold)
++            Text("Kirim + Simpan ke Robot", fontWeight = FontWeight.SemiBold)
++        }
++
++        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
++            OutlinedButton(
++                onClick = { vm.applyTuningAndBase(kp, ki, kd, base.toInt()) },
++                modifier = Modifier.weight(1f),
++                enabled = state.connected,
++                shape = MaterialTheme.shapes.medium,
++                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
++            ) {
++                Text("Terapkan Saja", fontSize = 13.sp)
++            }
++            OutlinedButton(
++                onClick = { vm.resetTuning() },
++                modifier = Modifier.weight(1f),
++                enabled = state.connected,
++                shape = MaterialTheme.shapes.medium,
++                border = BorderStroke(1.dp, RED.copy(alpha = 0.45f)),
++                colors = ButtonDefaults.outlinedButtonColors(contentColor = RED),
++            ) {
++                Text("Reset Default", fontSize = 13.sp)
++            }
+         }
+ 
+         Banner(
+-            "Nilai ini tidak disimpan ke NVS. Setelah robot restart, tuning kembali ke nilai di config.h.",
++            "Gunakan Kirim + Simpan agar PID dan Base PWM tersimpan di NVS dan bertahan setelah robot dimatikan.",
+             MaterialTheme.colorScheme.onSurfaceVariant,
+         )
+     }

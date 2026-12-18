@@ -1,0 +1,248 @@
+diff --git a/app/src/main/java/id/laprax/linefollower/LfViewModel.kt b/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
+index e455029..36703b6 100644
+--- a/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
++++ b/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
+@@ -32,7 +32,12 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+         val connected: Boolean get() = connection is LfBle.State.Connected
+     }
+ 
++    companion object {
++        const val MAX_ROUTE = 16
++    }
++
+     private val ble = LfBle(app)
++    private var pendingBase: Int? = null
+     private val _state = MutableStateFlow(UiState())
+     val state: StateFlow<UiState> = _state.asStateFlow()
+ 
+@@ -72,7 +77,14 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+         send(Protocol.setSide(side))
+     }
+ 
+-    fun addTurn(turn: Turn) = _state.update { it.copy(route = it.route + turn) }
++    fun addTurn(turn: Turn) = _state.update { s ->
++        if (s.route.size >= MAX_ROUTE) {
++            note("Maksimal $MAX_ROUTE langkah route")
++            s
++        } else {
++            s.copy(route = s.route + turn)
++        }
++    }
+ 
+     fun removeTurn(index: Int) = _state.update {
+         val list = it.route.toMutableList()
+@@ -117,6 +129,16 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+ 
+     fun applyBase(pwm: Int) = send(Protocol.base(pwm))
+ 
++    fun applyTuningAndBase(kp: Float, ki: Float, kd: Float, base: Int) {
++        if (!_state.value.connected) {
++            note("Belum terhubung")
++            return
++        }
++        pendingBase = base
++        ble.send(Protocol.tuning(kp, ki, kd))
++        ble.send(Protocol.base(base))
++    }
++
+     // -------------------------------------------------------------- event
+ 
+     private fun send(command: String) {
+@@ -144,6 +166,17 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+                     ble.send(Protocol.stream(true))
+                     ble.send("d")
+                 }
++                if (event.state is LfBle.State.Idle || event.state is LfBle.State.Failed) {
++                    pendingBase = null
++                    _state.update {
++                        it.copy(
++                            frame = null,
++                            status = null,
++                            calibValid = null,
++                            firmware = null,
++                        )
++                    }
++                }
+                 if (event.state is LfBle.State.Failed) {
+                     note((event.state as LfBle.State.Failed).reason)
+                 }
+@@ -173,7 +206,16 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+                 it.copy(route = event.info.turns, side = event.info.side)
+             }
+ 
+-            is Protocol.Event.TuningEvent -> _state.update { it.copy(tuning = event.tuning) }
++            is Protocol.Event.TuningEvent -> _state.update { s ->
++                val expectedBase = pendingBase
++                val merged = if (expectedBase != null && event.tuning.base != expectedBase) {
++                    event.tuning.copy(base = expectedBase)
++                } else {
++                    pendingBase = null
++                    event.tuning
++                }
++                s.copy(tuning = merged)
++            }
+ 
+             is Protocol.Event.Ok -> note("OK ${event.message}".trim())
+ 
+diff --git a/app/src/main/java/id/laprax/linefollower/ble/LfBle.kt b/app/src/main/java/id/laprax/linefollower/ble/LfBle.kt
+index 5cfdcde..ec55afc 100644
+--- a/app/src/main/java/id/laprax/linefollower/ble/LfBle.kt
++++ b/app/src/main/java/id/laprax/linefollower/ble/LfBle.kt
+@@ -17,6 +17,8 @@ import android.bluetooth.le.ScanSettings
+ import android.content.Context
+ import android.content.pm.PackageManager
+ import android.os.Build
++import android.os.Handler
++import android.os.Looper
+ import android.os.ParcelUuid
+ import androidx.core.content.ContextCompat
+ import kotlinx.coroutines.flow.MutableSharedFlow
+@@ -57,6 +59,7 @@ class LfBle(context: Context) {
+         private val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+ 
+         private const val TARGET_MTU = 185
++        private const val SCAN_TIMEOUT_MS = 12_000L
+     }
+ 
+     private val app = context.applicationContext
+@@ -80,6 +83,8 @@ class LfBle(context: Context) {
+ 
+     private var scanning = false
+     private var scanCallback: ScanCallback? = null
++    private val mainHandler = Handler(Looper.getMainLooper())
++    private val scanTimeoutRunnable = Runnable { stopScan() }
+ 
+     // ------------------------------------------------------------- izin
+ 
+@@ -132,6 +137,7 @@ class LfBle(context: Context) {
+             }
+ 
+             override fun onScanFailed(errorCode: Int) {
++                mainHandler.removeCallbacks(scanTimeoutRunnable)
+                 scanning = false
+                 emitState(State.Failed("Scan gagal (kode $errorCode)"))
+             }
+@@ -140,11 +146,14 @@ class LfBle(context: Context) {
+         scanCallback = cb
+         scanning = true
+         scanner.startScan(filters, settings, cb)
++        mainHandler.removeCallbacks(scanTimeoutRunnable)
++        mainHandler.postDelayed(scanTimeoutRunnable, SCAN_TIMEOUT_MS)
+         emitState(State.Scanning)
+     }
+ 
+     @SuppressLint("MissingPermission")
+     fun stopScan() {
++        mainHandler.removeCallbacks(scanTimeoutRunnable)
+         val cb = scanCallback
+         scanCallback = null
+         if (!scanning) return
+@@ -201,7 +210,9 @@ class LfBle(context: Context) {
+             writeQueue.clear()
+             writing = false
+         }
+-        rxBuffer.setLength(0)
++        synchronized(rxBuffer) {
++            rxBuffer.setLength(0)
++        }
+     }
+ 
+     // ------------------------------------------------------------- tulis
+@@ -251,7 +262,10 @@ class LfBle(context: Context) {
+         }
+ 
+         if (!ok) {
+-            synchronized(lock) { writing = false }
++            synchronized(lock) {
++                writeQueue.clear()
++                writing = false
++            }
+         }
+     }
+ 
+diff --git a/app/src/main/java/id/laprax/linefollower/ui/App.kt b/app/src/main/java/id/laprax/linefollower/ui/App.kt
+index e837680..fd4ceba 100644
+--- a/app/src/main/java/id/laprax/linefollower/ui/App.kt
++++ b/app/src/main/java/id/laprax/linefollower/ui/App.kt
+@@ -692,7 +692,8 @@ private fun RouteTab(state: LfViewModel.UiState, vm: LfViewModel) {
+                     modifier = Modifier.fillMaxWidth(),
+                 )
+                 Spacer(Modifier.height(12.dp))
+-                TurnButton("↑", "Lurus", MaterialTheme.colorScheme.primary) {
++                val routeFull = state.route.size >= LfViewModel.MAX_ROUTE
++                TurnButton("↑", "Lurus", MaterialTheme.colorScheme.primary, enabled = !routeFull) {
+                     vm.addTurn(Turn.STRAIGHT)
+                 }
+                 Spacer(Modifier.height(8.dp))
+@@ -700,15 +701,15 @@ private fun RouteTab(state: LfViewModel.UiState, vm: LfViewModel) {
+                     horizontalArrangement = Arrangement.spacedBy(24.dp),
+                     verticalAlignment = Alignment.CenterVertically,
+                 ) {
+-                    TurnButton("←", "Kiri", MaterialTheme.colorScheme.primary) {
++                    TurnButton("←", "Kiri", MaterialTheme.colorScheme.primary, enabled = !routeFull) {
+                         vm.addTurn(Turn.LEFT)
+                     }
+-                    TurnButton("→", "Kanan", MaterialTheme.colorScheme.primary) {
++                    TurnButton("→", "Kanan", MaterialTheme.colorScheme.primary, enabled = !routeFull) {
+                         vm.addTurn(Turn.RIGHT)
+                     }
+                 }
+                 Spacer(Modifier.height(8.dp))
+-                TurnButton("↓", "Finish", GREEN) {
++                TurnButton("↓", "Finish", GREEN, enabled = !routeFull) {
+                     vm.addTurn(Turn.FINISH)
+                 }
+             }
+@@ -731,7 +732,7 @@ private fun RouteTab(state: LfViewModel.UiState, vm: LfViewModel) {
+                         style = MaterialTheme.typography.titleSmall,
+                         modifier = Modifier.weight(1f),
+                     )
+-                    PillBadge("${state.route.size} langkah", AMBER)
++                    PillBadge("${state.route.size}/${LfViewModel.MAX_ROUTE} langkah", if (state.route.size >= LfViewModel.MAX_ROUTE) RED else AMBER)
+                 }
+ 
+                 if (state.route.isNotEmpty()) {
+@@ -889,10 +890,11 @@ private fun SideSegment(text: String, selected: Boolean, onClick: () -> Unit) {
+ }
+ 
+ @Composable
+-private fun TurnButton(symbol: String, label: String, accent: Color, onClick: () -> Unit) {
++private fun TurnButton(symbol: String, label: String, accent: Color, enabled: Boolean = true, onClick: () -> Unit) {
+     Column(horizontalAlignment = Alignment.CenterHorizontally) {
+         FilledTonalButton(
+             onClick = onClick,
++            enabled = enabled,
+             modifier = Modifier.size(64.dp),
+             shape = MaterialTheme.shapes.medium,
+             contentPadding = PaddingValues(0.dp),
+@@ -1017,7 +1019,7 @@ private fun RunTab(state: LfViewModel.UiState, vm: LfViewModel) {
+             val stateColor = when (status?.state) {
+                 "RUN", "TURN" -> GREEN
+                 "IDLE", "READY" -> AMBER
+-                "ERR", "FAULT" -> RED
++                "ERROR", "ERR", "FAULT" -> RED
+                 else -> MaterialTheme.colorScheme.onSurface
+             }
+             Stat("State", status?.state ?: "-", Modifier.weight(1f), valueColor = stateColor)
+@@ -1224,7 +1226,7 @@ private fun TuneTab(state: LfViewModel.UiState, vm: LfViewModel) {
+         }
+ 
+         Button(
+-            onClick = { vm.applyTuning(kp, ki, kd); vm.applyBase(base.toInt()) },
++            onClick = { vm.applyTuningAndBase(kp, ki, kd, base.toInt()) },
+             modifier = Modifier
+                 .fillMaxWidth()
+                 .height(48.dp),
+@@ -1292,7 +1294,11 @@ private fun SliderRow(
+         }
+         Slider(
+             value = value,
+-            onValueChange = onChange,
++            onValueChange = { raw ->
++                val snapped = (kotlin.math.round((raw - range.start) / step) * step + range.start)
++                    .coerceIn(range.start, range.endInclusive)
++                onChange(snapped)
++            },
+             valueRange = range,
+             colors = SliderDefaults.colors(
+                 thumbColor = MaterialTheme.colorScheme.primary,

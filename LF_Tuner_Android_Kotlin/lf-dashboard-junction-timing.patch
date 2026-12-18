@@ -1,0 +1,727 @@
+diff '--color=auto' -ruN orig/app/src/main/java/id/laprax/linefollower/LfViewModel.kt new/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
+--- a/app/src/main/java/id/laprax/linefollower/LfViewModel.kt	2026-12-16 15:41:10.961385784 +0000
++++ b/app/src/main/java/id/laprax/linefollower/LfViewModel.kt	2026-12-17 12:23:22.883768752 +0000
+@@ -26,6 +26,8 @@
+         val route: List<Turn> = emptyList(),
+         val side: Char = 'R',
+         val tuning: Protocol.Tuning? = null,
++        val timing: Protocol.TimingConfig = Protocol.TimingConfig(),
++        val junctionTimings: Map<Int, Protocol.JunctionTiming> = emptyMap(),
+         val firmware: String? = null,
+         val log: List<String> = emptyList(),
+     ) {
+@@ -86,33 +88,72 @@
+         }
+     }
+ 
+-    fun removeTurn(index: Int) = _state.update {
+-        val list = it.route.toMutableList()
+-        if (index in list.indices) list.removeAt(index)
+-        it.copy(route = list)
++    fun removeTurn(index: Int) = _state.update { s ->
++        val list = s.route.toMutableList()
++        if (index !in list.indices) return@update s
++        list.removeAt(index)
++        val nextMap = buildMap {
++            s.junctionTimings.forEach { (k, v) ->
++                when {
++                    k < index -> put(k, v)
++                    k > index -> put(k - 1, v)
++                }
++            }
++        }
++        s.copy(route = list, junctionTimings = nextMap)
+     }
+ 
+-    fun moveTurn(index: Int, delta: Int) = _state.update {
+-        val list = it.route.toMutableList()
++    fun moveTurn(index: Int, delta: Int) = _state.update { s ->
++        val list = s.route.toMutableList()
+         val target = index + delta
+-        if (index in list.indices && target in list.indices) {
+-            val tmp = list[index]
+-            list[index] = list[target]
+-            list[target] = tmp
++        if (index !in list.indices || target !in list.indices) return@update s
++        val tmp = list[index]
++        list[index] = list[target]
++        list[target] = tmp
++        val nextMap = s.junctionTimings.toMutableMap()
++        val tA = nextMap.remove(index)
++        val tB = nextMap.remove(target)
++        if (tA != null) nextMap[target] = tA
++        if (tB != null) nextMap[index] = tB
++        s.copy(route = list, junctionTimings = nextMap)
++    }
++
++    fun clearRoute() = _state.update { it.copy(route = emptyList(), junctionTimings = emptyMap()) }
++
++    fun updateJunctionTiming(index: Int, timing: Protocol.JunctionTiming, sendNow: Boolean = true) {
++        _state.update { s ->
++            val nextMap = s.junctionTimings.toMutableMap()
++            if (timing.isCustom) nextMap[index] = timing else nextMap.remove(index)
++            s.copy(junctionTimings = nextMap)
++        }
++        if (sendNow && _state.value.connected) {
++            if (timing.isCustom) {
++                ble.send(Protocol.setJunctionTiming(index + 1, timing))
++            } else {
++                ble.send(Protocol.resetJunctionTiming(index + 1))
++            }
++            ble.send(Protocol.saveJunctionTimings())
+         }
+-        it.copy(route = list)
+     }
+ 
+-    fun clearRoute() = _state.update { it.copy(route = emptyList()) }
+-
+     fun sendRoute() {
+         val route = _state.value.route
+         if (route.isEmpty()) {
+             note("Route kosong")
+             return
+         }
+-        send(Protocol.setRoute(route))
+-        send(Protocol.saveRoute())
++        if (!_state.value.connected) {
++            note("Belum terhubung")
++            return
++        }
++        ble.send(Protocol.setRoute(route))
++        ble.send(Protocol.resetAllJunctionTimings())
++        _state.value.junctionTimings.forEach { (idx, jt) ->
++            if (idx in route.indices && jt.isCustom) {
++                ble.send(Protocol.setJunctionTiming(idx + 1, jt))
++            }
++        }
++        ble.send(Protocol.saveRoute())
+     }
+ 
+     fun requestRoute() = send("route")
+@@ -169,6 +210,30 @@
+         ble.send(Protocol.saveTuning())
+     }
+ 
++    fun applyGlobalTiming(cfg: Protocol.TimingConfig, turnPwmManual: Int?, save: Boolean) {
++        if (!_state.value.connected) {
++            note("Belum terhubung")
++            return
++        }
++        ble.send(Protocol.setTurnPre(cfg.pre))
++        ble.send(Protocol.setTurnMin(cfg.tmin))
++        ble.send(Protocol.setTurnBrake(cfg.brk))
++        ble.send(Protocol.setTurnTimeout(cfg.tto))
++        ble.send(Protocol.setLostTimeout(cfg.lto))
++        ble.send(Protocol.setCooldown(cfg.cd))
++        ble.send(Protocol.setUturnBack(cfg.back))
++        ble.send(Protocol.setUturnMin(cfg.umin))
++        ble.send(Protocol.setFinishPause(cfg.pause))
++        ble.send(Protocol.setRoundTrip(cfg.roundTrip))
++        if (turnPwmManual != null) {
++            ble.send(Protocol.setTurnPwm(turnPwmManual))
++        } else {
++            ble.send(Protocol.setTurnPwmAuto())
++        }
++        if (save) ble.send(Protocol.saveTuning())
++        ble.send(Protocol.requestTimingConfig())
++    }
++
+     fun resetTuning() {
+         pendingBase = null
+         send(Protocol.resetTuning())
+@@ -257,6 +322,23 @@
+                 s.copy(tuning = merged)
+             }
+ 
++            is Protocol.Event.TimingEvent -> _state.update {
++                it.copy(timing = event.config)
++            }
++
++            Protocol.Event.JunctionTimingClear -> _state.update {
++                it.copy(junctionTimings = emptyMap())
++            }
++
++            is Protocol.Event.JunctionTimingRow -> _state.update { s ->
++                val idx0 = event.index - 1
++                if (idx0 in 0 until MAX_ROUTE) {
++                    s.copy(junctionTimings = s.junctionTimings + (idx0 to event.timing))
++                } else {
++                    s
++                }
++            }
++
+             is Protocol.Event.Ok -> note("OK ${event.message}".trim())
+ 
+             is Protocol.Event.Err -> note("Ditolak: ${event.message}")
+diff '--color=auto' -ruN orig/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt new/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt
+--- a/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt	2026-12-16 15:41:10.961385784 +0000
++++ b/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt	2026-12-17 12:23:22.883768752 +0000
+@@ -54,6 +54,32 @@
+ 
+     data class Tuning(val kp: Float, val ki: Float, val kd: Float, val base: Int)
+ 
++    data class TimingConfig(
++        val pre: Int = 120,
++        val tmin: Int = 140,
++        val brk: Int = 50,
++        val tto: Int = 2000,
++        val lto: Int = 2000,
++        val cd: Int = 120,
++        val back: Int = 200,
++        val umin: Int = 450,
++        val pause: Int = 3000,
++        val roundTrip: Boolean = true,
++        val turnPwm: Int = 400,
++        val turnManual: Boolean = false,
++    )
++
++    data class JunctionTiming(
++        val pre: Int = -1,
++        val tmin: Int = -1,
++        val brk: Int = -1,
++        val tto: Int = -1,
++        val pwm: Int = -1,
++    ) {
++        val isCustom: Boolean
++            get() = pre >= 0 || tmin >= 0 || brk >= 0 || tto >= 0 || pwm >= 0
++    }
++
+     sealed interface Event {
+         data class Hello(val version: String) : Event
+         data class Sensors(val frame: SensorFrame) : Event
+@@ -62,6 +88,9 @@
+         data class CalibValid(val valid: Boolean) : Event
+         data class Route(val info: RouteInfo) : Event
+         data class TuningEvent(val tuning: Tuning) : Event
++        data class TimingEvent(val config: TimingConfig) : Event
++        object JunctionTimingClear : Event
++        data class JunctionTimingRow(val index: Int, val timing: JunctionTiming) : Event
+         data class Ok(val message: String) : Event
+         data class Err(val message: String) : Event
+         data class Unknown(val line: String) : Event
+@@ -113,6 +142,28 @@
+ 
+     fun resetAll() = "reset all"
+ 
++    fun setTurnPre(ms: Int) = "pre $ms"
++    fun setTurnMin(ms: Int) = "tmin $ms"
++    fun setTurnBrake(ms: Int) = "brk $ms"
++    fun setTurnTimeout(ms: Int) = "tto $ms"
++    fun setLostTimeout(ms: Int) = "lto $ms"
++    fun setCooldown(ms: Int) = "cd $ms"
++    fun setUturnBack(ms: Int) = "back $ms"
++    fun setUturnMin(ms: Int) = "umin $ms"
++    fun setFinishPause(ms: Int) = "pause $ms"
++    fun setRoundTrip(on: Boolean) = if (on) "rt 1" else "rt 0"
++    fun setTurnPwm(pwm: Int) = "t $pwm"
++    fun setTurnPwmAuto() = "t auto"
++    fun requestTimingConfig() = "cfg"
++
++    fun setJunctionTiming(idx1Based: Int, t: JunctionTiming) =
++        "jcfg $idx1Based ${t.pre} ${t.tmin} ${t.brk} ${t.tto} ${t.pwm}"
++
++    fun resetJunctionTiming(idx1Based: Int) = "jcfg reset $idx1Based"
++    fun resetAllJunctionTimings() = "jcfg reset"
++    fun saveJunctionTimings() = "jcfg save"
++    fun requestJunctionTimings() = "jcfg"
++
+     private fun fmt(v: Float): String {
+         // Tiga desimal cukup; hindari notasi ilmiah untuk nilai kecil.
+         val s = String.format(java.util.Locale.US, "%.3f", v)
+@@ -132,6 +183,8 @@
+             line.startsWith("#K ") -> parseCalib(line.removePrefix("#K "))
+             line.startsWith("#R ") -> parseRoute(line.removePrefix("#R "))
+             line.startsWith("#P ") -> parseTuning(line.removePrefix("#P "))
++            line.startsWith("#T ") -> parseTimingConfig(line.removePrefix("#T "))
++            line.startsWith("#J ") -> parseJunctionTiming(line.removePrefix("#J "))
+             line.startsWith("OK ") -> Event.Ok(line.removePrefix("OK "))
+             line == "OK" -> Event.Ok("")
+             line.startsWith("ERR") -> Event.Err(line.removePrefix("ERR").trim())
+@@ -273,4 +326,49 @@
+ 
+         return Event.TuningEvent(Tuning(kp, ki, kd, basePwm))
+     }
++
++    private fun parseTimingConfig(rest: String): Event {
++        var cfg = TimingConfig()
++        for (token in rest.split(' ')) {
++            val i = token.indexOf('=')
++            if (i <= 0) continue
++            val key = token.substring(0, i)
++            val value = token.substring(i + 1)
++            when (key) {
++                "pre" -> cfg = cfg.copy(pre = value.toIntOrNull() ?: cfg.pre)
++                "tmin" -> cfg = cfg.copy(tmin = value.toIntOrNull() ?: cfg.tmin)
++                "brk" -> cfg = cfg.copy(brk = value.toIntOrNull() ?: cfg.brk)
++                "tto" -> cfg = cfg.copy(tto = value.toIntOrNull() ?: cfg.tto)
++                "lto" -> cfg = cfg.copy(lto = value.toIntOrNull() ?: cfg.lto)
++                "cd" -> cfg = cfg.copy(cd = value.toIntOrNull() ?: cfg.cd)
++                "back" -> cfg = cfg.copy(back = value.toIntOrNull() ?: cfg.back)
++                "umin" -> cfg = cfg.copy(umin = value.toIntOrNull() ?: cfg.umin)
++                "pause" -> cfg = cfg.copy(pause = value.toIntOrNull() ?: cfg.pause)
++                "rt" -> cfg = cfg.copy(roundTrip = value == "1")
++                "turn" -> cfg = cfg.copy(turnPwm = value.toIntOrNull() ?: cfg.turnPwm)
++                "tman" -> cfg = cfg.copy(turnManual = value == "1")
++            }
++        }
++        return Event.TimingEvent(cfg)
++    }
++
++    private fun parseJunctionTiming(rest: String): Event {
++        val trimmed = rest.trim()
++        if (trimmed == "clear") return Event.JunctionTimingClear
++        val map = trimmed.split(' ').mapNotNull { token ->
++            val i = token.indexOf('=')
++            if (i <= 0) null else token.substring(0, i) to token.substring(i + 1)
++        }.toMap()
++        val idx = map["i"]?.toIntOrNull() ?: return Event.Unknown("#J $rest")
++        return Event.JunctionTimingRow(
++            index = idx,
++            timing = JunctionTiming(
++                pre = map["pre"]?.toIntOrNull() ?: -1,
++                tmin = map["tmin"]?.toIntOrNull() ?: -1,
++                brk = map["brk"]?.toIntOrNull() ?: -1,
++                tto = map["tto"]?.toIntOrNull() ?: -1,
++                pwm = map["pwm"]?.toIntOrNull() ?: -1,
++            )
++        )
++    }
+ }
+\ No newline at end of file
+diff '--color=auto' -ruN orig/app/src/main/java/id/laprax/linefollower/ui/App.kt new/app/src/main/java/id/laprax/linefollower/ui/App.kt
+--- a/app/src/main/java/id/laprax/linefollower/ui/App.kt	2026-12-16 15:41:10.961385784 +0000
++++ b/app/src/main/java/id/laprax/linefollower/ui/App.kt	2026-12-17 12:23:22.884768752 +0000
+@@ -951,56 +951,200 @@
+                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                     )
+                 } else {
++                    var expandedJunction by remember { mutableStateOf<Int?>(null) }
+                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                         state.route.forEachIndexed { index, turn ->
+                             val tint = turnColor(turn)
++                            val jt = state.junctionTimings[index] ?: Protocol.JunctionTiming()
++                            val expanded = expandedJunction == index
++                            val isTurnStep = turn == Turn.LEFT || turn == Turn.RIGHT
+                             Surface(
+                                 color = MaterialTheme.colorScheme.surfaceVariant,
+                                 shape = MaterialTheme.shapes.small,
++                                border = if (jt.isCustom) BorderStroke(1.dp, AMBER.copy(alpha = 0.5f)) else null,
+                             ) {
+-                                Row(
+-                                    Modifier
+-                                        .fillMaxWidth()
+-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+-                                    verticalAlignment = Alignment.CenterVertically,
+-                                ) {
+-                                    Text(
+-                                        "${index + 1}",
+-                                        modifier = Modifier.width(24.dp),
+-                                        fontSize = 12.sp,
+-                                        fontFamily = FontFamily.Monospace,
+-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+-                                    )
+-                                    Box(
++                                Column(Modifier.fillMaxWidth()) {
++                                    Row(
+                                         Modifier
+-                                            .size(26.dp)
+-                                            .background(tint.copy(alpha = 0.16f), RoundedCornerShape(6.dp)),
+-                                        contentAlignment = Alignment.Center,
++                                            .fillMaxWidth()
++                                            .clickable(enabled = isTurnStep) {
++                                                expandedJunction = if (expanded) null else index
++                                            }
++                                            .padding(horizontal = 10.dp, vertical = 6.dp),
++                                        verticalAlignment = Alignment.CenterVertically,
+                                     ) {
+                                         Text(
+-                                            symbol(turn),
+-                                            fontSize = 14.sp,
+-                                            fontWeight = FontWeight.Bold,
+-                                            color = tint,
++                                            "${index + 1}",
++                                            modifier = Modifier.width(24.dp),
++                                            fontSize = 12.sp,
++                                            fontFamily = FontFamily.Monospace,
++                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                         )
++                                        Box(
++                                            Modifier
++                                                .size(26.dp)
++                                                .background(tint.copy(alpha = 0.16f), RoundedCornerShape(6.dp)),
++                                            contentAlignment = Alignment.Center,
++                                        ) {
++                                            Text(
++                                                symbol(turn),
++                                                fontSize = 14.sp,
++                                                fontWeight = FontWeight.Bold,
++                                                color = tint,
++                                            )
++                                        }
++                                        Spacer(Modifier.width(10.dp))
++                                        Column(Modifier.weight(1f)) {
++                                            Text(
++                                                label(turn),
++                                                fontSize = 14.sp,
++                                                fontWeight = FontWeight.Medium,
++                                            )
++                                            if (jt.isCustom) {
++                                                val parts = buildList {
++                                                    if (jt.pre >= 0) add("pre:${jt.pre}")
++                                                    if (jt.tmin >= 0) add("tmin:${jt.tmin}")
++                                                    if (jt.brk >= 0) add("brk:${jt.brk}")
++                                                    if (jt.tto >= 0) add("tto:${jt.tto}")
++                                                    if (jt.pwm >= 0) add("pwm:${jt.pwm}")
++                                                }
++                                                Text(
++                                                    parts.joinToString(" "),
++                                                    fontSize = 10.sp,
++                                                    fontFamily = FontFamily.Monospace,
++                                                    color = AMBER,
++                                                    maxLines = 1,
++                                                    overflow = TextOverflow.Ellipsis,
++                                                )
++                                            }
++                                        }
++                                        if (isTurnStep) {
++                                            MiniButton(
++                                                text = if (expanded) "▴" else "▾",
++                                                tint = if (jt.isCustom || expanded) AMBER else MaterialTheme.colorScheme.onSurfaceVariant,
++                                            ) {
++                                                expandedJunction = if (expanded) null else index
++                                            }
++                                            Spacer(Modifier.width(4.dp))
++                                        }
++                                        MiniButton("↑", enabled = index > 0) {
++                                            if (expandedJunction == index) expandedJunction = index - 1
++                                            vm.moveTurn(index, -1)
++                                        }
++                                        Spacer(Modifier.width(4.dp))
++                                        MiniButton("↓", enabled = index < state.route.lastIndex) {
++                                            if (expandedJunction == index) expandedJunction = index + 1
++                                            vm.moveTurn(index, 1)
++                                        }
++                                        Spacer(Modifier.width(4.dp))
++                                        MiniButton("✕", tint = RED) {
++                                            if (expandedJunction == index) expandedJunction = null
++                                            vm.removeTurn(index)
++                                        }
+                                     }
+-                                    Spacer(Modifier.width(10.dp))
+-                                    Text(
+-                                        label(turn),
+-                                        modifier = Modifier.weight(1f),
+-                                        fontSize = 14.sp,
+-                                        fontWeight = FontWeight.Medium,
+-                                    )
+-                                    MiniButton("↑", enabled = index > 0) {
+-                                        vm.moveTurn(index, -1)
+-                                    }
+-                                    Spacer(Modifier.width(4.dp))
+-                                    MiniButton("↓", enabled = index < state.route.lastIndex) {
+-                                        vm.moveTurn(index, 1)
+-                                    }
+-                                    Spacer(Modifier.width(4.dp))
+-                                    MiniButton("✕", tint = RED) {
+-                                        vm.removeTurn(index)
++
++                                    if (expanded && isTurnStep) {
++                                        var preTxt by remember(index, jt.pre) { mutableStateOf(if (jt.pre >= 0) jt.pre.toString() else "") }
++                                        var tminTxt by remember(index, jt.tmin) { mutableStateOf(if (jt.tmin >= 0) jt.tmin.toString() else "") }
++                                        var brkTxt by remember(index, jt.brk) { mutableStateOf(if (jt.brk >= 0) jt.brk.toString() else "") }
++                                        var ttoTxt by remember(index, jt.tto) { mutableStateOf(if (jt.tto >= 0) jt.tto.toString() else "") }
++                                        var pwmTxt by remember(index, jt.pwm) { mutableStateOf(if (jt.pwm >= 0) jt.pwm.toString() else "") }
++
++                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
++                                        Column(
++                                            Modifier
++                                                .fillMaxWidth()
++                                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.65f))
++                                                .padding(10.dp),
++                                            verticalArrangement = Arrangement.spacedBy(8.dp),
++                                        ) {
++                                            Text(
++                                                "Timing Belok J${index + 1} (kosong = ikut global)",
++                                                style = MaterialTheme.typography.labelSmall,
++                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
++                                            )
++                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                                                OutlinedTextField(
++                                                    value = preTxt,
++                                                    onValueChange = { s -> preTxt = s.filter { it.isDigit() }.take(4) },
++                                                    label = { Text("pre", fontSize = 11.sp) },
++                                                    placeholder = { Text("${state.timing.pre}", fontSize = 12.sp) },
++                                                    singleLine = true,
++                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                                                    modifier = Modifier.weight(1f),
++                                                )
++                                                OutlinedTextField(
++                                                    value = tminTxt,
++                                                    onValueChange = { s -> tminTxt = s.filter { it.isDigit() }.take(4) },
++                                                    label = { Text("tmin", fontSize = 11.sp) },
++                                                    placeholder = { Text("${state.timing.tmin}", fontSize = 12.sp) },
++                                                    singleLine = true,
++                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                                                    modifier = Modifier.weight(1f),
++                                                )
++                                                OutlinedTextField(
++                                                    value = brkTxt,
++                                                    onValueChange = { s -> brkTxt = s.filter { it.isDigit() }.take(3) },
++                                                    label = { Text("brk", fontSize = 11.sp) },
++                                                    placeholder = { Text("${state.timing.brk}", fontSize = 12.sp) },
++                                                    singleLine = true,
++                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                                                    modifier = Modifier.weight(1f),
++                                                )
++                                            }
++                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                                                OutlinedTextField(
++                                                    value = ttoTxt,
++                                                    onValueChange = { s -> ttoTxt = s.filter { it.isDigit() }.take(4) },
++                                                    label = { Text("tto (ms)", fontSize = 11.sp) },
++                                                    placeholder = { Text("${state.timing.tto}", fontSize = 12.sp) },
++                                                    singleLine = true,
++                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                                                    modifier = Modifier.weight(1f),
++                                                )
++                                                OutlinedTextField(
++                                                    value = pwmTxt,
++                                                    onValueChange = { s -> pwmTxt = s.filter { it.isDigit() }.take(3) },
++                                                    label = { Text("Turn PWM", fontSize = 11.sp) },
++                                                    placeholder = { Text("${state.timing.turnPwm}", fontSize = 12.sp) },
++                                                    singleLine = true,
++                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                                                    modifier = Modifier.weight(1f),
++                                                )
++                                            }
++                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                                                OutlinedButton(
++                                                    onClick = {
++                                                        preTxt = ""
++                                                        tminTxt = ""
++                                                        brkTxt = ""
++                                                        ttoTxt = ""
++                                                        pwmTxt = ""
++                                                        vm.updateJunctionTiming(index, Protocol.JunctionTiming())
++                                                    },
++                                                    modifier = Modifier.weight(1f),
++                                                    shape = MaterialTheme.shapes.small,
++                                                ) {
++                                                    Text("Reset Global", fontSize = 12.sp)
++                                                }
++                                                Button(
++                                                    onClick = {
++                                                        val updated = Protocol.JunctionTiming(
++                                                            pre = preTxt.toIntOrNull()?.coerceIn(0, 800) ?: -1,
++                                                            tmin = tminTxt.toIntOrNull()?.coerceIn(0, 1500) ?: -1,
++                                                            brk = brkTxt.toIntOrNull()?.coerceIn(0, 500) ?: -1,
++                                                            tto = ttoTxt.toIntOrNull()?.coerceIn(300, 5000) ?: -1,
++                                                            pwm = pwmTxt.toIntOrNull()?.coerceIn(120, 900) ?: -1,
++                                                        )
++                                                        vm.updateJunctionTiming(index, updated)
++                                                    },
++                                                    modifier = Modifier.weight(1f),
++                                                    shape = MaterialTheme.shapes.small,
++                                                ) {
++                                                    Text("Simpan J${index + 1}", fontSize = 12.sp)
++                                                }
++                                            }
++                                        }
+                                     }
+                                 }
+                             }
+@@ -1167,7 +1311,7 @@
+ @Composable
+ private fun RunTab(state: LfViewModel.UiState, vm: LfViewModel) {
+     val status = state.status
+-    val running = status?.state == "RUN" || status?.state == "TURN"
++    val running = status?.state == "RUN" || status?.state == "TURN" || status?.state == "UTURN"
+     val btnColor by animateColorAsState(
+         when {
+             !state.connected -> MaterialTheme.colorScheme.surfaceVariant
+@@ -1221,6 +1365,7 @@
+         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+             val stateColor = when (status?.state) {
+                 "RUN", "TURN" -> GREEN
++                "UTURN" -> AMBER
+                 "IDLE", "READY" -> AMBER
+                 "ERROR", "ERR", "FAULT" -> RED
+                 else -> MaterialTheme.colorScheme.onSurface
+@@ -1469,6 +1614,177 @@
+             MaterialTheme.colorScheme.onSurfaceVariant,
+         )
+ 
++        // Timing Belok & U-Turn Global
++        var gPre by remember(state.timing) { mutableStateOf(state.timing.pre.toString()) }
++        var gTmin by remember(state.timing) { mutableStateOf(state.timing.tmin.toString()) }
++        var gBrk by remember(state.timing) { mutableStateOf(state.timing.brk.toString()) }
++        var gTto by remember(state.timing) { mutableStateOf(state.timing.tto.toString()) }
++        var gLto by remember(state.timing) { mutableStateOf(state.timing.lto.toString()) }
++        var gCd by remember(state.timing) { mutableStateOf(state.timing.cd.toString()) }
++        var gBack by remember(state.timing) { mutableStateOf(state.timing.back.toString()) }
++        var gUmin by remember(state.timing) { mutableStateOf(state.timing.umin.toString()) }
++        var gPause by remember(state.timing) { mutableStateOf(state.timing.pause.toString()) }
++        var gTurnPwm by remember(state.timing) { mutableStateOf(if (state.timing.turnManual) state.timing.turnPwm.toString() else "") }
++        var gRoundTrip by remember(state.timing) { mutableStateOf(state.timing.roundTrip) }
++
++        Card(
++            Modifier.fillMaxWidth(),
++            shape = MaterialTheme.shapes.medium,
++            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
++            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
++        ) {
++            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
++                Text("Timing Belok & U-Turn (Global)", style = MaterialTheme.typography.titleSmall)
++                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                    OutlinedTextField(
++                        value = gPre,
++                        onValueChange = { s -> gPre = s.filter { it.isDigit() }.take(4) },
++                        label = { Text("pre (ms)", fontSize = 11.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                    OutlinedTextField(
++                        value = gTmin,
++                        onValueChange = { s -> gTmin = s.filter { it.isDigit() }.take(4) },
++                        label = { Text("tmin (ms)", fontSize = 11.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                    OutlinedTextField(
++                        value = gBrk,
++                        onValueChange = { s -> gBrk = s.filter { it.isDigit() }.take(3) },
++                        label = { Text("brk (ms)", fontSize = 11.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                }
++                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                    OutlinedTextField(
++                        value = gTto,
++                        onValueChange = { s -> gTto = s.filter { it.isDigit() }.take(4) },
++                        label = { Text("tto (ms)", fontSize = 11.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                    OutlinedTextField(
++                        value = gLto,
++                        onValueChange = { s -> gLto = s.filter { it.isDigit() }.take(4) },
++                        label = { Text("lto (ms)", fontSize = 11.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                    OutlinedTextField(
++                        value = gCd,
++                        onValueChange = { s -> gCd = s.filter { it.isDigit() }.take(4) },
++                        label = { Text("cd (ms)", fontSize = 11.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                }
++                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                    OutlinedTextField(
++                        value = gBack,
++                        onValueChange = { s -> gBack = s.filter { it.isDigit() }.take(4) },
++                        label = { Text("back (ms)", fontSize = 11.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                    OutlinedTextField(
++                        value = gUmin,
++                        onValueChange = { s -> gUmin = s.filter { it.isDigit() }.take(4) },
++                        label = { Text("umin (ms)", fontSize = 11.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                    OutlinedTextField(
++                        value = gPause,
++                        onValueChange = { s -> gPause = s.filter { it.isDigit() }.take(5) },
++                        label = { Text("pause", fontSize = 11.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                }
++                Row(
++                    Modifier.fillMaxWidth(),
++                    verticalAlignment = Alignment.CenterVertically,
++                    horizontalArrangement = Arrangement.spacedBy(8.dp),
++                ) {
++                    OutlinedTextField(
++                        value = gTurnPwm,
++                        onValueChange = { s -> gTurnPwm = s.filter { it.isDigit() }.take(3) },
++                        label = { Text("Turn PWM (kosong=auto)", fontSize = 11.sp) },
++                        placeholder = { Text("${state.timing.turnPwm}", fontSize = 12.sp) },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
++                        Text("Pulang-Pergi", fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
++                        Spacer(Modifier.height(4.dp))
++                        Row(
++                            Modifier
++                                .clip(RoundedCornerShape(10.dp))
++                                .background(MaterialTheme.colorScheme.surfaceVariant)
++                                .padding(3.dp),
++                            horizontalArrangement = Arrangement.spacedBy(4.dp),
++                        ) {
++                            SideSegment("ON", selected = gRoundTrip) { gRoundTrip = true }
++                            SideSegment("OFF", selected = !gRoundTrip) { gRoundTrip = false }
++                        }
++                    }
++                }
++                val buildCfg = {
++                    Protocol.TimingConfig(
++                        pre = (gPre.toIntOrNull() ?: state.timing.pre).coerceIn(0, 800),
++                        tmin = (gTmin.toIntOrNull() ?: state.timing.tmin).coerceIn(0, 1500),
++                        brk = (gBrk.toIntOrNull() ?: state.timing.brk).coerceIn(0, 500),
++                        tto = (gTto.toIntOrNull() ?: state.timing.tto).coerceIn(300, 5000),
++                        lto = (gLto.toIntOrNull() ?: state.timing.lto).coerceIn(200, 5000),
++                        cd = (gCd.toIntOrNull() ?: state.timing.cd).coerceIn(0, 1000),
++                        back = (gBack.toIntOrNull() ?: state.timing.back).coerceIn(0, 1000),
++                        umin = (gUmin.toIntOrNull() ?: state.timing.umin).coerceIn(0, 2000),
++                        pause = (gPause.toIntOrNull() ?: state.timing.pause).coerceIn(0, 10000),
++                        roundTrip = gRoundTrip,
++                        turnPwm = state.timing.turnPwm,
++                        turnManual = gTurnPwm.isNotBlank(),
++                    )
++                }
++                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                    OutlinedButton(
++                        onClick = {
++                            val manualPwm = gTurnPwm.toIntOrNull()?.coerceIn(120, 900)
++                            vm.applyGlobalTiming(buildCfg(), manualPwm, save = false)
++                        },
++                        enabled = state.connected,
++                        modifier = Modifier.weight(1f),
++                        shape = MaterialTheme.shapes.medium,
++                    ) {
++                        Text("Terapkan Timing", fontSize = 12.sp)
++                    }
++                    Button(
++                        onClick = {
++                            val manualPwm = gTurnPwm.toIntOrNull()?.coerceIn(120, 900)
++                            vm.applyGlobalTiming(buildCfg(), manualPwm, save = true)
++                        },
++                        enabled = state.connected,
++                        modifier = Modifier.weight(1f),
++                        shape = MaterialTheme.shapes.medium,
++                    ) {
++                        Text("Simpan Timing", fontSize = 12.sp)
++                    }
++                }
++            }
++        }
++
+         Card(
+             Modifier.fillMaxWidth(),
+             shape = MaterialTheme.shapes.medium,

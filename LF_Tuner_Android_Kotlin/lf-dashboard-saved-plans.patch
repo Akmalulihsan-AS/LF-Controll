@@ -1,0 +1,395 @@
+diff --git a/app/src/main/java/id/laprax/linefollower/LfViewModel.kt b/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
+index 87bacc9..101b7f4 100644
+--- a/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
++++ b/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
+@@ -28,6 +28,7 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+         val tuning: Protocol.Tuning? = null,
+         val timing: Protocol.TimingConfig = Protocol.TimingConfig(),
+         val junctionTimings: Map<Int, Protocol.JunctionTiming> = emptyMap(),
++        val savedPlans: List<SavedPlan> = emptyList(),
+         val firmware: String? = null,
+         val log: List<String> = emptyList(),
+     ) {
+@@ -39,8 +40,9 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+     }
+ 
+     private val ble = LfBle(app)
++    private val planStore = PlanStore(app)
+     private var pendingBase: Int? = null
+-    private val _state = MutableStateFlow(UiState())
++    private val _state = MutableStateFlow(UiState(savedPlans = planStore.loadAll()))
+     val state: StateFlow<UiState> = _state.asStateFlow()
+ 
+     init {
+@@ -156,6 +158,76 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+         ble.send(Protocol.saveRoute())
+     }
+ 
++    fun saveCurrentPlan(name: String) {
++        val s = _state.value
++        if (s.route.isEmpty()) {
++            note("Route kosong, tidak bisa simpan plan")
++            return
++        }
++        val cleanName = name.trim().ifBlank { "Plan ${s.savedPlans.size + 1}" }
++        val existing = s.savedPlans.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
++        val entry = SavedPlan(
++            id = existing?.id ?: System.currentTimeMillis().toString(),
++            name = cleanName,
++            side = s.side,
++            route = s.route,
++            junctionTimings = s.junctionTimings.filter { (idx, jt) -> idx in s.route.indices && jt.isCustom },
++        )
++        val updated = if (existing != null) {
++            s.savedPlans.map { if (it.id == existing.id) entry else it }
++        } else {
++            s.savedPlans + entry
++        }
++        planStore.saveAll(updated)
++        _state.update { it.copy(savedPlans = updated) }
++        note("Plan '$cleanName' disimpan di HP")
++    }
++
++    fun loadPlan(id: String) {
++        val plan = _state.value.savedPlans.firstOrNull { it.id == id } ?: return
++        _state.update {
++            it.copy(
++                side = plan.side,
++                route = plan.route,
++                junctionTimings = plan.junctionTimings,
++            )
++        }
++        note("Plan '${plan.name}' dimuat ke editor")
++    }
++
++    fun uploadPlan(id: String) {
++        val plan = _state.value.savedPlans.firstOrNull { it.id == id } ?: return
++        _state.update {
++            it.copy(
++                side = plan.side,
++                route = plan.route,
++                junctionTimings = plan.junctionTimings,
++            )
++        }
++        if (!_state.value.connected) {
++            note("Belum terhubung — plan dimuat di HP saja")
++            return
++        }
++        ble.send(Protocol.setSide(plan.side))
++        ble.send(Protocol.setRoute(plan.route))
++        ble.send(Protocol.resetAllJunctionTimings())
++        plan.junctionTimings.forEach { (idx, jt) ->
++            if (idx in plan.route.indices && jt.isCustom) {
++                ble.send(Protocol.setJunctionTiming(idx + 1, jt))
++            }
++        }
++        ble.send(Protocol.saveRoute())
++        note("Plan '${plan.name}' diupload ke robot")
++    }
++
++    fun deletePlan(id: String) {
++        val removed = _state.value.savedPlans.firstOrNull { it.id == id } ?: return
++        val updated = _state.value.savedPlans.filterNot { it.id == id }
++        planStore.saveAll(updated)
++        _state.update { it.copy(savedPlans = updated) }
++        note("Plan '${removed.name}' dihapus")
++    }
++
+     fun requestRoute() = send("route")
+ 
+     fun resetRoute() = send(Protocol.resetRoute())
+diff --git a/app/src/main/java/id/laprax/linefollower/PlanStore.kt b/app/src/main/java/id/laprax/linefollower/PlanStore.kt
+new file mode 100644
+index 0000000..720f246
+--- /dev/null
++++ b/app/src/main/java/id/laprax/linefollower/PlanStore.kt
+@@ -0,0 +1,91 @@
++package id.laprax.linefollower
++
++import android.content.Context
++import id.laprax.linefollower.ble.Protocol.JunctionTiming
++import id.laprax.linefollower.ble.Protocol.Turn
++import org.json.JSONArray
++import org.json.JSONObject
++
++data class SavedPlan(
++    val id: String,
++    val name: String,
++    val side: Char,
++    val route: List<Turn>,
++    val junctionTimings: Map<Int, JunctionTiming> = emptyMap(),
++)
++
++class PlanStore(context: Context) {
++
++    private val prefs = context.getSharedPreferences("lf_saved_plans", Context.MODE_PRIVATE)
++
++    fun loadAll(): List<SavedPlan> {
++        val raw = prefs.getString(KEY_PLANS, null) ?: return emptyList()
++        return try {
++            val arr = JSONArray(raw)
++            buildList {
++                for (i in 0 until arr.length()) {
++                    val o = arr.optJSONObject(i) ?: continue
++                    val id = o.optString("id").ifBlank { continue }
++                    val name = o.optString("name").ifBlank { "Plan ${i + 1}" }
++                    val side = o.optString("side", "R").firstOrNull() ?: 'R'
++                    val routeStr = o.optString("route", "")
++                    val route = routeStr.mapNotNull { Turn.of(it) }
++                    if (route.isEmpty()) continue
++
++                    val jMap = mutableMapOf<Int, JunctionTiming>()
++                    val jObj = o.optJSONObject("jtim")
++                    if (jObj != null) {
++                        val keys = jObj.keys()
++                        while (keys.hasNext()) {
++                            val k = keys.next()
++                            val idx = k.toIntOrNull() ?: continue
++                            val t = jObj.optJSONObject(k) ?: continue
++                            val jt = JunctionTiming(
++                                pre = t.optInt("pre", -1),
++                                tmin = t.optInt("tmin", -1),
++                                brk = t.optInt("brk", -1),
++                                tto = t.optInt("tto", -1),
++                                pwm = t.optInt("pwm", -1),
++                            )
++                            if (jt.isCustom) jMap[idx] = jt
++                        }
++                    }
++
++                    add(SavedPlan(id = id, name = name, side = side, route = route, junctionTimings = jMap))
++                }
++            }
++        } catch (_: Exception) {
++            emptyList()
++        }
++    }
++
++    fun saveAll(plans: List<SavedPlan>) {
++        val arr = JSONArray()
++        plans.forEach { p ->
++            val o = JSONObject()
++            o.put("id", p.id)
++            o.put("name", p.name)
++            o.put("side", p.side.toString())
++            o.put("route", p.route.joinToString(",") { it.code.toString() })
++            val jObj = JSONObject()
++            p.junctionTimings.forEach { (idx, jt) ->
++                if (jt.isCustom) {
++                    val t = JSONObject()
++                    t.put("pre", jt.pre)
++                    t.put("tmin", jt.tmin)
++                    t.put("brk", jt.brk)
++                    t.put("tto", jt.tto)
++                    t.put("pwm", jt.pwm)
++                    jObj.put(idx.toString(), t)
++                }
++            }
++            o.put("jtim", jObj)
++            arr.put(o)
++        }
++        prefs.edit().putString(KEY_PLANS, arr.toString()).apply()
++    }
++
++    companion object {
++        private const val KEY_PLANS = "plans_json"
++    }
++}
+diff --git a/app/src/main/java/id/laprax/linefollower/ui/App.kt b/app/src/main/java/id/laprax/linefollower/ui/App.kt
+index de7efe4..a3ea808 100644
+--- a/app/src/main/java/id/laprax/linefollower/ui/App.kt
++++ b/app/src/main/java/id/laprax/linefollower/ui/App.kt
+@@ -81,6 +81,7 @@ import androidx.compose.ui.unit.Dp
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.unit.sp
+ import id.laprax.linefollower.LfViewModel
++import id.laprax.linefollower.SavedPlan
+ import id.laprax.linefollower.ble.LfBle
+ import id.laprax.linefollower.ble.Protocol
+ import id.laprax.linefollower.ble.Protocol.Turn
+@@ -858,6 +859,9 @@ private fun RouteTab(state: LfViewModel.UiState, vm: LfViewModel) {
+             }
+         }
+ 
++        // Plan tersimpan lokal di HP
++        SavedPlansCard(state = state, vm = vm)
++
+         // D-Pad tambah persimpangan
+         Card(
+             Modifier.fillMaxWidth(),
+@@ -1209,6 +1213,175 @@ private fun RouteTab(state: LfViewModel.UiState, vm: LfViewModel) {
+     }
+ }
+ 
++@Composable
++private fun SavedPlansCard(state: LfViewModel.UiState, vm: LfViewModel) {
++    var showSaveDialog by remember { mutableStateOf(false) }
++    var planNameText by remember { mutableStateOf("") }
++    var pendingDelete by remember { mutableStateOf<SavedPlan?>(null) }
++
++    Card(
++        Modifier.fillMaxWidth(),
++        shape = MaterialTheme.shapes.medium,
++        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
++        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
++    ) {
++        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
++            Row(
++                Modifier.fillMaxWidth(),
++                verticalAlignment = Alignment.CenterVertically,
++            ) {
++                Column(Modifier.weight(1f)) {
++                    Text("Plan Tersimpan (HP)", style = MaterialTheme.typography.titleSmall)
++                    Text(
++                        "Simpan kombinasi sisi, route & timing per junction",
++                        style = MaterialTheme.typography.bodySmall,
++                        color = MaterialTheme.colorScheme.onSurfaceVariant,
++                    )
++                }
++                Spacer(Modifier.width(8.dp))
++                FilledTonalButton(
++                    onClick = {
++                        planNameText = "Plan ${state.savedPlans.size + 1}"
++                        showSaveDialog = true
++                    },
++                    enabled = state.route.isNotEmpty(),
++                    shape = MaterialTheme.shapes.small,
++                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
++                ) {
++                    Text("+ Simpan", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
++                }
++            }
++
++            if (state.savedPlans.isEmpty()) {
++                Text(
++                    "Belum ada plan tersimpan. Susun route di bawah lalu ketuk + Simpan.",
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                )
++            } else {
++                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                    state.savedPlans.forEach { plan ->
++                        val customCount = plan.junctionTimings.values.count { it.isCustom }
++                        val preview = plan.route.joinToString(",") { it.code.toString() }
++                        Surface(
++                            color = MaterialTheme.colorScheme.surfaceVariant,
++                            shape = MaterialTheme.shapes.small,
++                        ) {
++                            Column(
++                                Modifier
++                                    .fillMaxWidth()
++                                    .padding(10.dp),
++                                verticalArrangement = Arrangement.spacedBy(6.dp),
++                            ) {
++                                Row(
++                                    Modifier.fillMaxWidth(),
++                                    verticalAlignment = Alignment.CenterVertically,
++                                ) {
++                                    Text(
++                                        plan.name,
++                                        fontSize = 14.sp,
++                                        fontWeight = FontWeight.SemiBold,
++                                        modifier = Modifier.weight(1f),
++                                        maxLines = 1,
++                                        overflow = TextOverflow.Ellipsis,
++                                    )
++                                    PillBadge("Sisi ${plan.side}", TEAL)
++                                    if (customCount > 0) {
++                                        Spacer(Modifier.width(4.dp))
++                                        PillBadge("${customCount}J custom", AMBER)
++                                    }
++                                }
++                                Text(
++                                    preview,
++                                    fontSize = 11.sp,
++                                    fontFamily = FontFamily.Monospace,
++                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                                    maxLines = 1,
++                                    overflow = TextOverflow.Ellipsis,
++                                )
++                                Row(
++                                    Modifier.fillMaxWidth(),
++                                    verticalAlignment = Alignment.CenterVertically,
++                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
++                                ) {
++                                    OutlinedButton(
++                                        onClick = { vm.loadPlan(plan.id) },
++                                        modifier = Modifier.weight(1f),
++                                        shape = MaterialTheme.shapes.small,
++                                        contentPadding = PaddingValues(vertical = 4.dp),
++                                    ) {
++                                        Text("Muat", fontSize = 12.sp)
++                                    }
++                                    Button(
++                                        onClick = { vm.uploadPlan(plan.id) },
++                                        enabled = state.connected,
++                                        modifier = Modifier.weight(1.3f),
++                                        shape = MaterialTheme.shapes.small,
++                                        contentPadding = PaddingValues(vertical = 4.dp),
++                                    ) {
++                                        Text("Upload ke Robot", fontSize = 12.sp)
++                                    }
++                                    MiniButton("✕", tint = RED) {
++                                        pendingDelete = plan
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    if (showSaveDialog) {
++        AlertDialog(
++            onDismissRequest = { showSaveDialog = false },
++            title = { Text("Simpan Plan di HP") },
++            text = {
++                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                    Text(
++                        "Menyimpan sisi start (${state.side}), ${state.route.size} langkah route, dan timing per junction saat ini. Nama yang sama akan menimpa plan lama.",
++                        style = MaterialTheme.typography.bodySmall,
++                        color = MaterialTheme.colorScheme.onSurfaceVariant,
++                    )
++                    OutlinedTextField(
++                        value = planNameText,
++                        onValueChange = { planNameText = it.take(32) },
++                        label = { Text("Nama Plan") },
++                        singleLine = true,
++                        modifier = Modifier.fillMaxWidth(),
++                    )
++                }
++            },
++            confirmButton = {
++                Button(onClick = {
++                    vm.saveCurrentPlan(planNameText)
++                    showSaveDialog = false
++                }) {
++                    Text("Simpan")
++                }
++            },
++            dismissButton = {
++                TextButton(onClick = { showSaveDialog = false }) {
++                    Text("Batal")
++                }
++            },
++        )
++    }
++
++    pendingDelete?.let { plan ->
++        ConfirmResetDialog(
++            title = "Hapus Plan '${plan.name}'?",
++            message = "Plan akan dihapus dari penyimpanan HP. Route yang sedang aktif di robot tidak ikut terhapus.",
++            onConfirm = {
++                vm.deletePlan(plan.id)
++                pendingDelete = null
++            },
++            onDismiss = { pendingDelete = null },
++        )
++    }
++}
++
+ @Composable
+ private fun SideSegment(text: String, selected: Boolean, onClick: () -> Unit) {
+     val bg by animateColorAsState(

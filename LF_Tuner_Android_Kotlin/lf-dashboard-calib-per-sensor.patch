@@ -1,0 +1,393 @@
+diff --git a/app/src/main/java/id/laprax/linefollower/LfViewModel.kt b/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
+index 778d529..9f6e484 100644
+--- a/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
++++ b/app/src/main/java/id/laprax/linefollower/LfViewModel.kt
+@@ -123,6 +123,21 @@ class LfViewModel(app: Application) : AndroidViewModel(app) {
+ 
+     fun markBlack() = send(Protocol.calBlack())
+ 
++    fun markWhiteChannel(ch: Int) = send(Protocol.calWhite(ch))
++
++    fun markBlackChannel(ch: Int) = send(Protocol.calBlack(ch))
++
++    fun setCalibChannel(ch: Int, min: Int, max: Int, thr: Int) {
++        if (!_state.value.connected) {
++            note("Belum terhubung")
++            return
++        }
++        ble.send(Protocol.calSet(ch, min, max))
++        ble.send(Protocol.calThreshold(ch, thr))
++    }
++
++    fun setThresholdAll(thr: Int) = send(Protocol.calThreshold(thr))
++
+     fun saveCalib() = send(Protocol.calSave())
+ 
+     fun applyTuning(kp: Float, ki: Float, kd: Float) = send(Protocol.tuning(kp, ki, kd))
+diff --git a/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt b/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt
+index a6c63d7..a46d970 100644
+--- a/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt
++++ b/app/src/main/java/id/laprax/linefollower/ble/Protocol.kt
+@@ -47,7 +47,7 @@ object Protocol {
+         val calibOk: Boolean,
+     )
+ 
+-    data class CalibRow(val channel: Int, val min: Int, val max: Int, val span: Int)
++    data class CalibRow(val channel: Int, val min: Int, val max: Int, val span: Int, val thr: Int = 600)
+ 
+     data class RouteInfo(val turns: List<Turn>, val side: Char)
+ 
+@@ -79,6 +79,16 @@ object Protocol {
+ 
+     fun calBlack() = "cal b"
+ 
++    fun calWhite(ch: Int) = "cal w $ch"
++
++    fun calBlack(ch: Int) = "cal b $ch"
++
++    fun calSet(ch: Int, min: Int, max: Int) = "cal set $ch $min $max"
++
++    fun calThreshold(thr: Int) = "cal thr $thr"
++
++    fun calThreshold(ch: Int, thr: Int) = "cal thr $ch $thr"
++
+     fun calSave() = "cal save"
+ 
+     fun calRefresh() = "cal"
+@@ -207,6 +217,7 @@ object Protocol {
+                 min = map["min"]?.toIntOrNull() ?: 0,
+                 max = map["max"]?.toIntOrNull() ?: 0,
+                 span = map["span"]?.toIntOrNull() ?: 0,
++                thr = map["thr"]?.toIntOrNull() ?: 600,
+             )
+         )
+     }
+diff --git a/app/src/main/java/id/laprax/linefollower/ui/App.kt b/app/src/main/java/id/laprax/linefollower/ui/App.kt
+index 70e1211..6226c1c 100644
+--- a/app/src/main/java/id/laprax/linefollower/ui/App.kt
++++ b/app/src/main/java/id/laprax/linefollower/ui/App.kt
+@@ -43,7 +43,9 @@ import androidx.compose.material3.MaterialTheme
+ import androidx.compose.material3.NavigationBar
+ import androidx.compose.material3.NavigationBarItem
+ import androidx.compose.material3.NavigationBarItemDefaults
++import androidx.compose.foundation.text.KeyboardOptions
+ import androidx.compose.material3.OutlinedButton
++import androidx.compose.material3.OutlinedTextField
+ import androidx.compose.material3.Scaffold
+ import androidx.compose.material3.Slider
+ import androidx.compose.material3.SliderDefaults
+@@ -70,6 +72,7 @@ import androidx.compose.ui.graphics.StrokeJoin
+ import androidx.compose.ui.graphics.drawscope.Stroke
+ import androidx.compose.ui.text.font.FontFamily
+ import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.input.KeyboardType
+ import androidx.compose.ui.text.style.TextAlign
+ import androidx.compose.ui.text.style.TextOverflow
+ import androidx.compose.ui.unit.Dp
+@@ -482,7 +485,7 @@ private fun CalibTab(state: LfViewModel.UiState, vm: LfViewModel) {
+         }
+ 
+         // Sensor Live Card
+-        SensorLiveCard(frame = state.frame, height = 116.dp)
++        SensorLiveCard(frame = state.frame, calib = state.calib, height = 116.dp)
+ 
+         // Tombol aksi kalibrasi
+         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+@@ -554,7 +557,54 @@ private fun CalibTab(state: LfViewModel.UiState, vm: LfViewModel) {
+             null -> Banner("Kalibrasi belum dibaca dari robot", MaterialTheme.colorScheme.onSurfaceVariant)
+         }
+ 
++        // Threshold Global (semua kanal sekaligus)
++        var globalThrText by remember(state.calib[1]?.thr) {
++            mutableStateOf((state.calib[1]?.thr ?: 600).toString())
++        }
++        Card(
++            Modifier.fillMaxWidth(),
++            shape = MaterialTheme.shapes.medium,
++            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
++            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
++        ) {
++            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
++                Text("Threshold Hitam Global (0–1000)", style = MaterialTheme.typography.titleSmall)
++                Text(
++                    "Atur ambang batas deteksi garis hitam untuk semua sensor sekaligus, atau ketuk S1–S8 di bawah untuk kalibrasi/threshold per sensor.",
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                )
++                Row(
++                    Modifier.fillMaxWidth(),
++                    verticalAlignment = Alignment.CenterVertically,
++                    horizontalArrangement = Arrangement.spacedBy(8.dp),
++                ) {
++                    OutlinedTextField(
++                        value = globalThrText,
++                        onValueChange = { s -> globalThrText = s.filter { it.isDigit() }.take(4) },
++                        label = { Text("Threshold") },
++                        singleLine = true,
++                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                        modifier = Modifier.weight(1f),
++                    )
++                    FilledTonalButton(
++                        onClick = {
++                            val v = (globalThrText.toIntOrNull() ?: 600).coerceIn(50, 950)
++                            globalThrText = v.toString()
++                            vm.setThresholdAll(v)
++                        },
++                        enabled = state.connected,
++                        modifier = Modifier.height(52.dp),
++                        shape = MaterialTheme.shapes.medium,
++                    ) {
++                        Text("Set Semua")
++                    }
++                }
++            }
++        }
++
+         if (state.calib.isNotEmpty()) {
++            var selectedCh by remember { mutableStateOf<Int?>(null) }
+             Card(
+                 Modifier.fillMaxWidth(),
+                 shape = MaterialTheme.shapes.medium,
+@@ -562,13 +612,25 @@ private fun CalibTab(state: LfViewModel.UiState, vm: LfViewModel) {
+                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+             ) {
+                 Column(Modifier.padding(14.dp)) {
+-                    Text("Detail Kanal Sensor", style = MaterialTheme.typography.titleSmall)
++                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
++                        Text(
++                            "Detail & Kalibrasi Per Sensor",
++                            style = MaterialTheme.typography.titleSmall,
++                            modifier = Modifier.weight(1f),
++                        )
++                        Text(
++                            "Ketuk baris untuk edit",
++                            style = MaterialTheme.typography.bodySmall,
++                            color = MaterialTheme.colorScheme.onSurfaceVariant,
++                        )
++                    }
+                     Spacer(Modifier.height(10.dp))
+                     Row(Modifier.fillMaxWidth()) {
+-                        Cell("CH", 0.7f, true)
+-                        Cell("MIN", 1f, true)
+-                        Cell("MAX", 1f, true)
+-                        Cell("SPAN", 1.2f, true)
++                        Cell("CH", 0.65f, true)
++                        Cell("MIN", 0.95f, true)
++                        Cell("MAX", 0.95f, true)
++                        Cell("SPAN", 0.95f, true)
++                        Cell("THR", 0.9f, true)
+                     }
+                     HorizontalDivider(
+                         Modifier.padding(vertical = 8.dp),
+@@ -576,21 +638,104 @@ private fun CalibTab(state: LfViewModel.UiState, vm: LfViewModel) {
+                     )
+                     state.calib.toSortedMap().forEach { (ch, row) ->
+                         val ok = row.span >= 250
++                        val expanded = selectedCh == ch
+                         Row(
+                             Modifier
+                                 .fillMaxWidth()
+-                                .padding(vertical = 4.dp),
++                                .clip(RoundedCornerShape(6.dp))
++                                .background(if (expanded) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent)
++                                .clickable { selectedCh = if (expanded) null else ch }
++                                .padding(vertical = 6.dp, horizontal = 4.dp),
+                             verticalAlignment = Alignment.CenterVertically,
+                         ) {
+-                            Cell("S$ch", 0.7f, false, MaterialTheme.colorScheme.onSurfaceVariant)
+-                            Cell(row.min.toString(), 1f, false)
+-                            Cell(row.max.toString(), 1f, false)
+-                            Cell(
+-                                row.span.toString(),
+-                                1.2f,
+-                                false,
+-                                if (ok) GREEN else RED,
+-                            )
++                            Cell("S$ch", 0.65f, false, MaterialTheme.colorScheme.primary)
++                            Cell(row.min.toString(), 0.95f, false)
++                            Cell(row.max.toString(), 0.95f, false)
++                            Cell(row.span.toString(), 0.95f, false, if (ok) GREEN else RED)
++                            Cell(row.thr.toString(), 0.9f, false, AMBER)
++                        }
++
++                        if (expanded) {
++                            var minText by remember(ch, row.min) { mutableStateOf(row.min.toString()) }
++                            var maxText by remember(ch, row.max) { mutableStateOf(row.max.toString()) }
++                            var thrText by remember(ch, row.thr) { mutableStateOf(row.thr.toString()) }
++
++                            Surface(
++                                Modifier
++                                    .fillMaxWidth()
++                                    .padding(vertical = 6.dp),
++                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
++                                shape = MaterialTheme.shapes.small,
++                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
++                            ) {
++                                Column(
++                                    Modifier.padding(10.dp),
++                                    verticalArrangement = Arrangement.spacedBy(8.dp),
++                                ) {
++                                    Text(
++                                        "Kalibrasi & Threshold S$ch",
++                                        style = MaterialTheme.typography.labelMedium,
++                                        color = MaterialTheme.colorScheme.onSurface,
++                                    )
++                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
++                                        OutlinedButton(
++                                            onClick = { vm.markWhiteChannel(ch) },
++                                            enabled = state.connected,
++                                            modifier = Modifier.weight(1f),
++                                            shape = MaterialTheme.shapes.small,
++                                        ) {
++                                            Text("Ambil Putih S$ch", fontSize = 12.sp)
++                                        }
++                                        OutlinedButton(
++                                            onClick = { vm.markBlackChannel(ch) },
++                                            enabled = state.connected,
++                                            modifier = Modifier.weight(1f),
++                                            shape = MaterialTheme.shapes.small,
++                                        ) {
++                                            Text("Ambil Hitam S$ch", fontSize = 12.sp)
++                                        }
++                                    }
++                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++                                        OutlinedTextField(
++                                            value = minText,
++                                            onValueChange = { s -> minText = s.filter { it.isDigit() }.take(4) },
++                                            label = { Text("Min") },
++                                            singleLine = true,
++                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                                            modifier = Modifier.weight(1f),
++                                        )
++                                        OutlinedTextField(
++                                            value = maxText,
++                                            onValueChange = { s -> maxText = s.filter { it.isDigit() }.take(4) },
++                                            label = { Text("Max") },
++                                            singleLine = true,
++                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                                            modifier = Modifier.weight(1f),
++                                        )
++                                        OutlinedTextField(
++                                            value = thrText,
++                                            onValueChange = { s -> thrText = s.filter { it.isDigit() }.take(4) },
++                                            label = { Text("Thr") },
++                                            singleLine = true,
++                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
++                                            modifier = Modifier.weight(1f),
++                                        )
++                                    }
++                                    Button(
++                                        onClick = {
++                                            val mn = (minText.toIntOrNull() ?: row.min).coerceIn(0, 4095)
++                                            val mx = (maxText.toIntOrNull() ?: row.max).coerceIn(0, 4095)
++                                            val th = (thrText.toIntOrNull() ?: row.thr).coerceIn(50, 950)
++                                            vm.setCalibChannel(ch, mn, mx, th)
++                                        },
++                                        enabled = state.connected,
++                                        modifier = Modifier.fillMaxWidth(),
++                                        shape = MaterialTheme.shapes.small,
++                                    ) {
++                                        Text("Terapkan S$ch (Jangan lupa Simpan ke Robot)")
++                                    }
++                                }
++                            }
+                         }
+                     }
+                 }
+@@ -1044,7 +1189,7 @@ private fun RunTab(state: LfViewModel.UiState, vm: LfViewModel) {
+             )
+         }
+ 
+-        SensorLiveCard(frame = state.frame, height = 110.dp)
++        SensorLiveCard(frame = state.frame, calib = state.calib, height = 110.dp)
+ 
+         // Motor PWM & Hitam
+         Card(
+@@ -1334,7 +1479,11 @@ private fun SliderRow(
+ // -------------------------------------------------------------------- parts
+ 
+ @Composable
+-private fun SensorLiveCard(frame: Protocol.SensorFrame?, height: Dp) {
++private fun SensorLiveCard(
++    frame: Protocol.SensorFrame?,
++    calib: Map<Int, Protocol.CalibRow> = emptyMap(),
++    height: Dp,
++) {
+     Card(
+         Modifier.fillMaxWidth(),
+         shape = MaterialTheme.shapes.medium,
+@@ -1361,13 +1510,17 @@ private fun SensorLiveCard(frame: Protocol.SensorFrame?, height: Dp) {
+                 }
+             }
+             Spacer(Modifier.height(12.dp))
+-            SensorBars(frame, height = height)
++            SensorBars(frame, calib = calib, height = height)
+         }
+     }
+ }
+ 
+ @Composable
+-private fun SensorBars(frame: Protocol.SensorFrame?, height: Dp) {
++private fun SensorBars(
++    frame: Protocol.SensorFrame?,
++    calib: Map<Int, Protocol.CalibRow> = emptyMap(),
++    height: Dp,
++) {
+     val values = frame?.values ?: List(8) { 0 }
+ 
+     Box(
+@@ -1375,35 +1528,19 @@ private fun SensorBars(frame: Protocol.SensorFrame?, height: Dp) {
+             .fillMaxWidth()
+             .height(height)
+     ) {
+-        // Garis referensi threshold 600
+-        Canvas(
+-            Modifier
+-                .fillMaxWidth()
+-                .fillMaxHeight()
+-                .padding(bottom = 26.dp)
+-        ) {
+-            val y = size.height * (1f - 0.6f)
+-            drawLine(
+-                color = Color(0xFF3A444E),
+-                start = Offset(0f, y),
+-                end = Offset(size.width, y),
+-                strokeWidth = 1.dp.toPx(),
+-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f),
+-            )
+-        }
+-
+         Row(
+             Modifier.fillMaxSize(),
+             horizontalArrangement = Arrangement.spacedBy(6.dp),
+         ) {
+             values.forEachIndexed { idx, value ->
++                val thr = calib[idx + 1]?.thr ?: 600
+                 val targetFraction = (value.coerceIn(0, 1000) / 1000f).coerceIn(0.03f, 1f)
+                 val fraction by animateFloatAsState(
+                     targetValue = targetFraction,
+                     animationSpec = tween(durationMillis = 90),
+                     label = "sensorBar$idx",
+                 )
+-                val onLine = value >= 600
++                val onLine = value >= thr
+ 
+                 Column(
+                     Modifier
+@@ -1426,6 +1563,16 @@ private fun SensorBars(frame: Protocol.SensorFrame?, height: Dp) {
+                                     RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp),
+                                 )
+                         )
++                        Canvas(Modifier.fillMaxSize()) {
++                            val thrFrac = (thr.coerceIn(0, 1000) / 1000f)
++                            val y = size.height * (1f - thrFrac)
++                            drawLine(
++                                color = Color(0xFF8B949E),
++                                start = Offset(0f, y),
++                                end = Offset(size.width, y),
++                                strokeWidth = 1.2.dp.toPx(),
++                            )
++                        }
+                     }
+                     Spacer(Modifier.height(4.dp))
+                     Text(
