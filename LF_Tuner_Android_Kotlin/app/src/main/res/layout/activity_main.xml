@@ -241,7 +241,7 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
-        <!-- Aturan Persimpangan -->
+        <!-- Rencana Persimpangan -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -253,8 +253,8 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginBottom="6dp"
-                android:text="Aturan Persimpangan (tetap di firmware)"
+                android:layout_marginBottom="10dp"
+                android:text="Rencana Persimpangan"
                 android:textColor="@color/text_main"
                 android:textSize="15sp"
                 android:textStyle="bold" />
@@ -262,44 +262,118 @@
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:layout_marginBottom="10dp"
                 android:gravity="center_vertical"
-                android:orientation="horizontal"
-                android:visibility="gone">
+                android:orientation="horizontal">
 
-                <EditText
-                    android:id="@+id/etSeq"
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="8dp"
-                    android:layout_weight="1"
-                    android:background="@drawable/bg_inset"
-                    android:importantForAutofill="no"
-                    android:inputType="textCapCharacters|textNoSuggestions"
-                    android:letterSpacing="0.15"
-                    android:maxLength="16"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp"
-                    android:paddingTop="10dp"
-                    android:paddingBottom="10dp"
-                    android:singleLine="true"
-                    android:text="LRWLRF"
-                    android:textColor="@color/text_main"
-                    android:textSize="15sp" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnSendSeq"
+                <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Kirim aturan"
-                    android:textAllCaps="false"
+                    android:layout_marginEnd="10dp"
+                    android:text="Mode"
+                    android:textColor="@color/text_muted"
+                    android:textSize="13sp" />
+
+                <Spinner
+                    android:id="@+id/spModePlan"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/planContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="6dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="10dp"
+                        android:text="Jumlah simpang"
+                        android:textColor="@color/text_muted"
+                        android:textSize="13sp" />
+
+                    <Spinner
+                        android:id="@+id/spNumJunc"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:layout_marginBottom="6dp"
+                    android:text="Jalan pergi"
+                    android:textColor="@color/text_muted"
+                    android:textSize="13sp"
                     android:textStyle="bold" />
+
+                <LinearLayout
+                    android:id="@+id/goContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:layout_marginBottom="6dp"
+                    android:text="Jalan pulang"
+                    android:textColor="@color/text_muted"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+
+                <LinearLayout
+                    android:id="@+id/backContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:orientation="horizontal">
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnSeqSend"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:text="Kirim rencana"
+                        android:textAllCaps="false"
+                        android:textStyle="bold" />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnSeqReset"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
+                        android:layout_weight="1"
+                        android:text="Isi default"
+                        android:textAllCaps="false" />
+                </LinearLayout>
             </LinearLayout>
 
             <TextView
+                android:id="@+id/tvSeqNote"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="0dp"
-                android:text="Pergi, simpang 1 sampai 8: R R L L R R L L. Simpang 9: berhenti di Base lalu putar balik. Pulang (dicerminkan): L L R R L L R R, simpang 9 berhenti total. Ubah di RULE_GO dan RULE_BACK pada main.cpp. Mode harus Misi lengkap."
+                android:layout_marginTop="8dp"
+                android:text="Mode Ikuti garis saja: robot hanya mengikuti garis, rencana simpang diabaikan. Mode Misi: tiap simpang dijalankan sesuai rencana. Pilih aksi tiap simpang, lalu tekan Kirim rencana (otomatis tersimpan di robot). Rencana pulang berjalan setelah aksi W di jalan pergi."
                 android:textColor="@color/text_muted"
                 android:textSize="12sp" />
         </LinearLayout>

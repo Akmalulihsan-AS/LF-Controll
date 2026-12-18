@@ -9,7 +9,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -75,6 +77,26 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         "KALIBRASI"
     )
 
+    private val actionCodes = listOf("L", "R", "S", "W", "F")
+    private val actionShortLabels = listOf(
+        "L - Kiri",
+        "R - Kanan",
+        "S - Lurus",
+        "W - Base + balik",
+        "F - Selesai"
+    )
+    private val actionFullLabels = listOf(
+        "L - Belok kiri",
+        "R - Belok kanan",
+        "S - Lurus",
+        "W - Berhenti di Base, putar balik",
+        "F - Selesai (berhenti)"
+    )
+    private val modePlanOptions = listOf("Ikuti garis saja", "Misi (pakai rencana simpang)")
+    private val defaultGo = "RRLLRRLLW"
+    private val defaultBack = "LLRRLLRRF"
+    private val maxJunc = 12
+
     private lateinit var ble: BleManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val debounceMap = HashMap<String, Runnable>()
@@ -88,8 +110,15 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
     private lateinit var tvPos: TextView
     private lateinit var tvCross: TextView
     private lateinit var btnCal: MaterialButton
-    private lateinit var etSeq: EditText
-    private lateinit var btnSendSeq: MaterialButton
+
+    private lateinit var spModePlan: Spinner
+    private lateinit var planContainer: LinearLayout
+    private lateinit var spNumJunc: Spinner
+    private lateinit var goContainer: LinearLayout
+    private lateinit var backContainer: LinearLayout
+    private lateinit var btnSeqSend: MaterialButton
+    private lateinit var btnSeqReset: MaterialButton
+
     private lateinit var mapContainer: LinearLayout
     private lateinit var btnMapWizard: MaterialButton
     private lateinit var btnMapSend: MaterialButton
@@ -102,7 +131,16 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
     private val sliderValMap = HashMap<String, TextView>()
     private val spinnerMap = HashMap<String, Spinner>()
     private val mapSpinners = ArrayList<Spinner>(8)
+
+    private val goRows = ArrayList<LinearLayout>()
+    private val goCells = ArrayList<View>(maxJunc)
+    private val goSpinners = ArrayList<Spinner>(maxJunc)
+    private val backRows = ArrayList<LinearLayout>()
+    private val backCells = ArrayList<View>(maxJunc)
+    private val backSpinners = ArrayList<Spinner>(maxJunc)
+
     private var suppressUiEvents = false
+    private var currentMode = 1
     private var calOn = false
 
     // Sensor mapping state
@@ -144,8 +182,15 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         tvPos = findViewById(R.id.tvPos)
         tvCross = findViewById(R.id.tvCross)
         btnCal = findViewById(R.id.btnCal)
-        etSeq = findViewById(R.id.etSeq)
-        btnSendSeq = findViewById(R.id.btnSendSeq)
+
+        spModePlan = findViewById(R.id.spModePlan)
+        planContainer = findViewById(R.id.planContainer)
+        spNumJunc = findViewById(R.id.spNumJunc)
+        goContainer = findViewById(R.id.goContainer)
+        backContainer = findViewById(R.id.backContainer)
+        btnSeqSend = findViewById(R.id.btnSeqSend)
+        btnSeqReset = findViewById(R.id.btnSeqReset)
+
         mapContainer = findViewById(R.id.mapContainer)
         btnMapWizard = findViewById(R.id.btnMapWizard)
         btnMapSend = findViewById(R.id.btnMapSend)
@@ -154,10 +199,12 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         tvLog = findViewById(R.id.tvLog)
         logScroll = findViewById(R.id.logScroll)
 
+        buildJunctionPlanUi()
         buildSensorMapUi()
         buildParameterUi()
+        syncModeUi(currentMode, sendToRobot = false)
         sensorBarView.setThreshold(128)
-        appendLog("LF Tuner v1.3 siap (19 parameter, aturan tetap di firmware).")
+        appendLog("LF Tuner v1.4 siap (19 parameter, rencana pergi-pulang & urutan sensor).")
 
         btnConnect.setOnClickListener {
             if (ble.isConnected) {
@@ -178,18 +225,20 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
         findViewById<MaterialButton>(R.id.btnGet).setOnClickListener { ble.sendLine("GET") }
         findViewById<MaterialButton>(R.id.btnDef).setOnClickListener { ble.sendLine("DEF") }
 
-        btnSendSeq.setOnClickListener {
-            val cleaned = etSeq.text.toString()
-                .uppercase(Locale.US)
-                .replace(Regex("[^LRSWF]"), "")
-            etSeq.setText(cleaned)
-            etSeq.setSelection(cleaned.length)
-            if (cleaned.isNotEmpty()) {
-                ble.sendLine("SEQ,$cleaned")
-                appendLog("Kirim aturan: $cleaned")
-            } else {
-                appendLog("Aturan kosong. Gunakan huruf L, R, S, W, atau F.")
+        btnSeqReset.setOnClickListener { setSeq(defaultGo, defaultBack) }
+        btnSeqSend.setOnClickListener {
+            if (!ble.isConnected) {
+                appendLog("Hubungkan robot dulu")
+                return@setOnClickListener
             }
+            val n = (spNumJunc.selectedItemPosition + 1).coerceIn(1, maxJunc)
+            val g = (0 until n).joinToString("") { actionCodes[goSpinners[it].selectedItemPosition] }
+            val b = (0 until n).joinToString("") { actionCodes[backSpinners[it].selectedItemPosition] }
+            if (!g.contains('W')) {
+                appendLog("Peringatan: jalan pergi tanpa W, robot tidak akan putar balik ke jalan pulang")
+            }
+            ble.sendLine("SEQ,$g,$b")
+            appendLog("Kirim rencana: pergi=$g, pulang=$b")
         }
 
         btnMapSend.setOnClickListener {
@@ -250,6 +299,175 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
             step < 0.05f -> String.format(Locale.US, "%.2f", v)
             step < 1f -> String.format(Locale.US, "%.2f", v).trimEnd('0').trimEnd('.')
             else -> v.roundToInt().toString()
+        }
+    }
+
+    private fun makeActionAdapter(): ArrayAdapter<String> {
+        val textMain = ContextCompat.getColor(this, R.color.text_main)
+        return object : ArrayAdapter<String>(
+            this,
+            android.R.layout.simple_spinner_item,
+            actionFullLabels
+        ) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = super.getView(position, convertView, parent) as TextView
+                tv.text = actionShortLabels.getOrElse(position) { actionFullLabels[position] }
+                tv.setTextColor(textMain)
+                tv.textSize = 13f
+                tv.maxLines = 1
+                tv.ellipsize = TextUtils.TruncateAt.END
+                return tv
+            }
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                return super.getDropDownView(position, convertView, parent)
+            }
+        }.apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+    }
+
+    private fun buildJunctionGrid(
+        host: LinearLayout,
+        rowList: ArrayList<LinearLayout>,
+        cellList: ArrayList<View>,
+        spinnerList: ArrayList<Spinner>
+    ) {
+        val textMuted = ContextCompat.getColor(this, R.color.text_muted)
+        rowList.clear()
+        cellList.clear()
+        spinnerList.clear()
+
+        for (row in 0 until (maxJunc / 2)) {
+            val rowLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                if (row > 0) setPadding(0, dp(6), 0, 0)
+            }
+            for (col in 0 until 2) {
+                val idx = row * 2 + col
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (col == 0) marginEnd = dp(6) else marginStart = dp(6)
+                    }
+                }
+                val lbl = TextView(this).apply {
+                    text = "Simpang ${idx + 1}"
+                    setTextColor(textMuted)
+                    textSize = 12f
+                }
+                val spinner = Spinner(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    )
+                    adapter = makeActionAdapter()
+                }
+                cell.addView(lbl)
+                cell.addView(spinner)
+                rowLayout.addView(cell)
+                cellList.add(cell)
+                spinnerList.add(spinner)
+            }
+            host.addView(rowLayout)
+            rowList.add(rowLayout)
+        }
+    }
+
+    private fun buildJunctionPlanUi() {
+        spModePlan.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            modePlanOptions
+        )
+        spModePlan.setSelection(currentMode)
+        spModePlan.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                if (!suppressUiEvents && pos != currentMode) {
+                    syncModeUi(pos, sendToRobot = true)
+                }
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        val countOptions = (1..maxJunc).map { it.toString() }
+        spNumJunc.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            countOptions
+        )
+        spNumJunc.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                showJunctionCount(pos + 1)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        buildJunctionGrid(goContainer, goRows, goCells, goSpinners)
+        buildJunctionGrid(backContainer, backRows, backCells, backSpinners)
+        setSeq(defaultGo, defaultBack)
+    }
+
+    private fun showJunctionCount(n: Int) {
+        val count = n.coerceIn(1, maxJunc)
+        for (row in goRows.indices) {
+            val vis = if (row * 2 >= count) View.GONE else View.VISIBLE
+            goRows[row].visibility = vis
+            backRows[row].visibility = vis
+        }
+        for (i in 0 until maxJunc) {
+            val vis = if (i < count) View.VISIBLE else View.INVISIBLE
+            goCells[i].visibility = vis
+            backCells[i].visibility = vis
+        }
+    }
+
+    private fun setSeq(gRaw: String, bRaw: String) {
+        val g = gRaw.uppercase(Locale.US).replace(Regex("[^LRSWF]"), "")
+        val b = bRaw.uppercase(Locale.US).replace(Regex("[^LRSWF]"), "")
+        val n = maxOf(g.length, b.length).coerceIn(1, maxJunc)
+        val prevSuppress = suppressUiEvents
+        suppressUiEvents = true
+        try {
+            spNumJunc.setSelection(n - 1)
+            val defaultIdx = actionCodes.indexOf("S").coerceAtLeast(0)
+            for (i in 0 until maxJunc) {
+                val gc = g.getOrNull(i)?.toString()
+                val bc = b.getOrNull(i)?.toString()
+                val gi = if (gc != null) actionCodes.indexOf(gc) else defaultIdx
+                val bi = if (bc != null) actionCodes.indexOf(bc) else defaultIdx
+                goSpinners[i].setSelection(if (gi >= 0) gi else defaultIdx)
+                backSpinners[i].setSelection(if (bi >= 0) bi else defaultIdx)
+            }
+            showJunctionCount(n)
+        } finally {
+            suppressUiEvents = prevSuppress
+        }
+    }
+
+    private fun syncModeUi(mode: Int, sendToRobot: Boolean) {
+        val m = mode.coerceIn(0, 1)
+        val changed = (m != currentMode)
+        currentMode = m
+        planContainer.alpha = if (m == 1) 1.0f else 0.45f
+
+        val prevSuppress = suppressUiEvents
+        suppressUiEvents = true
+        try {
+            if (spModePlan.selectedItemPosition != m) {
+                spModePlan.setSelection(m)
+            }
+            spinnerMap["mode"]?.let { sp ->
+                if (sp.selectedItemPosition != m) {
+                    sp.setSelection(m)
+                }
+            }
+        } finally {
+            suppressUiEvents = prevSuppress
+        }
+
+        if (sendToRobot && changed) {
+            ble.sendLine("S,mode,$m")
         }
     }
 
@@ -362,7 +580,13 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
                         onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                             override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
                                 if (!suppressUiEvents) {
-                                    ble.sendLine("S,${p.key},$pos")
+                                    if (p.key == "mode") {
+                                        if (pos != currentMode) {
+                                            syncModeUi(pos, sendToRobot = true)
+                                        }
+                                    } else {
+                                        ble.sendLine("S,${p.key},$pos")
+                                    }
                                 }
                             }
                             override fun onNothingSelected(parent: AdapterView<*>?) {}
@@ -404,6 +628,10 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
 
     private fun applyParamFromRobot(key: String, rawVal: String) {
         val f = rawVal.toFloatOrNull() ?: return
+        if (key == "mode") {
+            syncModeUi(f.roundToInt(), sendToRobot = false)
+            return
+        }
         suppressUiEvents = true
         try {
             sliderMap[key]?.let { sl ->
@@ -569,11 +797,9 @@ class MainActivity : AppCompatActivity(), BleManager.Listener {
                 }
             }
             "Q" -> {
-                val seq = if (f.size >= 2) {
-                    f[1].trim().uppercase(Locale.US).replace(Regex("[^LRSWF]"), "")
-                } else ""
-                etSeq.setText(seq)
-                etSeq.setSelection(seq.length)
+                if (f.size >= 3 && f[1].isNotBlank() && f[2].isNotBlank()) {
+                    setSeq(f[1].trim(), f[2].trim())
+                }
             }
             "OK", "ERR" -> appendLog(line)
         }
